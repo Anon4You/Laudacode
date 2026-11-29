@@ -441,6 +441,7 @@ pub enum WorkerCmd {
     /// Authenticated model-catalog fetch for `/provider add` (key already
     /// captured). Replies with a models picker or SetupModelsFailed.
     SetupListModels {
+        name: String,
         base_url: String,
         api_key: String,
     },
@@ -492,6 +493,11 @@ pub enum ProviderMenu {
 /// reality (hidden/experimental models like `stealth/ox-alpha` work by id
 /// long before they appear in /models), so typing an id must always win.
 pub const MANUAL_MODEL_ITEM: &str = "(+ type a model name instead)";
+
+/// Upper bound on catalog rows. OpenRouter already returns ~475 models, and
+/// the old 200 cap hid free aliases and everything after them; keep a high
+/// ceiling so a hostile catalog still can't allocate unbounded rows.
+const MAX_MODEL_ROWS: usize = 2000;
 
 #[derive(Clone)]
 struct WorkerBridge {
@@ -910,53 +916,60 @@ fn worker_main(
                     providers.insert(0, active);
                 }
 
-                let jobs = providers.into_iter().map(|(name, p)| async move {
-                    let fallback = p.model.clone();
-                    let result = match ChatClient::new(
-                        &p.base_url,
-                        &p.api_key,
-                        &p.headers,
-                        None,
-                        &p.kind,
-                    ) {
-                        Ok(mut client) => {
-                            // One retry is enough for a catalog peek; the
-                            // picker must not wait out six backoffs per
-                            // provider, nor hang on one stalled endpoint.
-                            client.set_max_retries(1);
-                            match tokio::time::timeout(
-                                std::time::Duration::from_secs(6),
-                                client.list_models(),
-                            )
-                            .await
-                            {
-                                Ok(result) => result,
-                                Err(_) => Err(anyhow::anyhow!("catalog request timed out")),
+                let jobs = providers.into_iter().map(|(name, p)| {
+                    let base_url = p.base_url.clone();
+                    async move {
+                        let fallback = p.model.clone();
+                        let result = match ChatClient::new(
+                            &p.base_url,
+                            &p.api_key,
+                            &p.headers,
+                            None,
+                            &p.kind,
+                        ) {
+                            Ok(mut client) => {
+                                // One retry is enough for a catalog peek; the
+                                // picker must not wait out six backoffs per
+                                // provider, nor hang on one stalled endpoint.
+                                client.set_max_retries(1);
+                                match tokio::time::timeout(
+                                    std::time::Duration::from_secs(6),
+                                    client.list_models(),
+                                )
+                                .await
+                                {
+                                    Ok(result) => result,
+                                    Err(_) => Err(anyhow::anyhow!("catalog request timed out")),
+                                }
                             }
-                        }
-                        Err(e) => Err(e),
-                    };
-                    (name, fallback, result)
+                            Err(e) => Err(e),
+                        };
+                        (name, base_url, fallback, result)
+                    }
                 });
-                let fetched = rt.block_on(futures_util::future::join_all(jobs));
+                // Fetch models.dev in parallel: it carries hidden/aliased ids
+                // that provider /models endpoints leave out.
+                let (fetched, catalog) = rt.block_on(async {
+                    tokio::join!(
+                        futures_util::future::join_all(jobs),
+                        crate::catalog::load()
+                    )
+                });
+                let catalog = catalog.unwrap_or_default();
                 let groups: Vec<(String, Vec<String>, bool)> = fetched
                     .into_iter()
-                    .map(|(name, fallback, result)| match result {
-                        Ok(mut models) => {
-                            models.truncate(200);
-                            if !fallback.is_empty() && !models.iter().any(|m| m == &fallback) {
-                                models.insert(0, fallback);
-                            }
-                            (name, models, true)
+                    .map(|(name, base_url, fallback, result)| {
+                        let extra = catalog.models_for(&name, &base_url);
+                        let (models, catalog_ok) = match result {
+                            Ok(models) => (models, true),
+                            Err(_) => (Vec::new(), !extra.is_empty()),
+                        };
+                        let mut models = merge_models(models, extra);
+                        models.truncate(MAX_MODEL_ROWS);
+                        if !fallback.is_empty() && !models.iter().any(|m| m == &fallback) {
+                            models.insert(0, fallback);
                         }
-                        Err(_) => {
-                            let models = if fallback.is_empty() {
-                                Vec::new()
-                            } else {
-                                vec![fallback]
-                            };
-                            (name, models, false)
-                        }
+                        (name, models, catalog_ok)
                     })
                     .collect();
 
@@ -1098,9 +1111,6 @@ so it will not be remembered",
                     src("api_key"),
                     Config::toml_path().display(),
                 );
-                if !a.api_key.is_empty() && placeholder_key(&a.api_key) {
-                    lines.push_str("warning  : key looks like a placeholder — fix the config file or unset OPENAI_API_KEY\n");
-                }
                 if !a.headers.is_empty() {
                     let names: Vec<&str> = a.headers.keys().map(|k| k.as_str()).collect();
                     lines.push_str(&format!("headers  : {}\n", names.join(", ")));
@@ -1745,15 +1755,25 @@ Create an AGENTS.md file for THIS project in this directory. First explore: read
                     let _ = ev_tx.send(WorkerEvent::Error(format!("{e:#}")));
                 }
             },
-            WorkerCmd::SetupListModels { base_url, api_key } => {
+            WorkerCmd::SetupListModels {
+                name,
+                base_url,
+                api_key,
+            } => {
                 // Authenticated catalog peek — this doubles as proof that
                 // the freshly typed key actually works before we save it.
                 let probe =
                     ChatClient::new(&base_url, &api_key, &Default::default(), None, "openai");
                 match probe.and_then(|c| rt.block_on(c.list_models())) {
                     Ok(models) => {
+                        let catalog = rt.block_on(crate::catalog::load()).unwrap_or_default();
+                        let models =
+                            merge_models(models, catalog.models_for(&name, &base_url));
                         let _ = ev_tx.send(WorkerEvent::Pick {
-                            title: "models".into(),
+                            // Distinct from the `/models` picker: selecting a
+                            // row here must finish provider setup, not switch
+                            // the currently active provider's model.
+                            title: "provider models".into(),
                             items: rows(with_manual_model_entry(models)),
                         });
                     }
@@ -1844,6 +1864,9 @@ Create an AGENTS.md file for THIS project in this directory. First explore: read
                 let client = ChatClient::new(&p.base_url, &p.api_key, &p.headers, None, &p.kind);
                 match client.and_then(|c| rt.block_on(c.list_models())) {
                     Ok(models) => {
+                        let catalog = rt.block_on(crate::catalog::load()).unwrap_or_default();
+                        let models =
+                            merge_models(models, catalog.models_for(&name, &p.base_url));
                         let mut items = with_manual_model_entry(models);
                         items.insert(0, "(keep current model)".into());
                         let _ = ev_tx.send(WorkerEvent::Pick {
@@ -2317,12 +2340,9 @@ impl App {
                 .map(|c| (c.name.clone(), c.description.clone()))
                 .collect(),
         );
-        let config_note = if placeholder_key(&self.active.api_key) {
-            format!(
-                "\n⚠ API key looks like a placeholder — fix {} or unset OPENAI_API_KEY",
-                Config::toml_path().display()
-            )
-        } else if self.active.sources.get("api_key").map(String::as_str) == Some("environment") {
+        let config_note = if self.active.sources.get("api_key").map(String::as_str)
+            == Some("environment")
+        {
             format!(
                 "\n· API key is coming from $OPENAI_API_KEY (overrides {})",
                 Config::toml_path().display()
@@ -2635,7 +2655,7 @@ impl App {
                             }
                             None => tui.push(Entry::Error("bad provider preset".into())),
                         }
-                    } else if let Some(models) = sel.strip_prefix("models:") {
+                    } else if let Some(models) = sel.strip_prefix("provider models:") {
                         // Add final step: model chosen from the authenticated
                         // catalog (the key was already proven to get here).
                         let model_choice = tui
@@ -2806,6 +2826,39 @@ impl App {
                                 }
                             }
                         }
+                    } else if tui
+                        .pending_setup
+                        .as_ref()
+                        .is_some_and(|ps| ps.need_name)
+                    {
+                        // Custom provider name: blank keeps the "custom" default.
+                        let chosen = match provider_name_or_default(&value) {
+                            Ok(name) => Some(name),
+                            Err(e) => {
+                                tui.push(Entry::Error(format!("{e}")));
+                                tui.open_input_modal(tuiapp::InputModal::new(
+                                    "Provider name — custom",
+                                    "Letters, digits, '-', '_' and '.' only. Leave blank to save as custom.",
+                                    false,
+                                ));
+                                tui.set_status("custom: enter provider name (blank = custom)");
+                                None
+                            }
+                        };
+                        if let Some(name) = chosen {
+                            if let Some(ps) = tui.pending_setup.as_mut() {
+                                ps.name = name.clone();
+                                ps.need_name = false;
+                                ps.need_base_url = true;
+                            }
+                            tui.push(Entry::User(format!("provider name: {name}")));
+                            tui.open_input_modal(tuiapp::InputModal::new(
+                                "Base URL — custom",
+                                "Paste the full OpenAI-compatible base URL (e.g. https://api.example.com/v1) and press Enter.",
+                                false,
+                            ));
+                            tui.set_status("custom: enter base URL");
+                        }
                     } else if value.trim().is_empty() {
                         tui.set_status("empty input — cancelled");
                         tui.pending_setup = None;
@@ -2829,9 +2882,11 @@ impl App {
                                 // Key answered → prove it via authenticated catalog.
                                 ps.api_key = Some(value.clone());
                                 let base_url = ps.base_url.clone();
+                                let name = ps.name.clone();
                                 tui.push(Entry::User(format!("api key: {}", mask_key(&value))));
                                 tui.set_status("fetching models…");
                                 let _ = ui_cmd.send(WorkerCmd::SetupListModels {
+                                    name,
                                     base_url,
                                     api_key: value,
                                 });
@@ -3840,32 +3895,6 @@ fn apply_agent_selection(tui: &mut Tui, name: &str) {
     ));
 }
 
-/// Keys that are obviously placeholders — warn instead of failing opaquely.
-fn placeholder_key(key: &str) -> bool {
-    let k = key.trim().to_lowercase();
-    if k.is_empty() {
-        return true;
-    }
-    const PLACEHOLDERS: &[&str] = &[
-        "<key>",
-        "your-key",
-        "your_key",
-        "yourkey",
-        "changeme",
-        "change-me",
-        "xxx",
-        "placeholder",
-        "sk-test",
-        "sk-xxx",
-        "sk-...",
-        "none",
-        "null",
-    ];
-    PLACEHOLDERS
-        .iter()
-        .any(|p| k == *p || (k.starts_with("sk-") && p.starts_with("sk-") && k.contains(&p[3..])))
-}
-
 /// Print the brand banner to a plain terminal (exec mode, wizard).
 /// The one-line identity shown when no logo fits `width`: the name, plus the
 /// version when both fit with a gap between them. The name is the last thing
@@ -4303,13 +4332,29 @@ fn preset_headers(base_url: &str) -> std::collections::BTreeMap<String, String> 
     h
 }
 
+fn provider_name_or_default(raw: &str) -> Result<String> {
+    let raw = raw.trim();
+    if raw.is_empty() {
+        Ok("custom".to_string())
+    } else {
+        crate::config::sanitize_name(raw)
+    }
+}
+
 /// Collect a base URL (custom presets only) and then the API key for a
 /// provider being added.
 fn begin_provider_key_setup(tui: &mut tuiapp::Tui, key: &str, base_url: &str) {
     let ps = tuiapp::ProviderSetup::add(key, base_url);
-    let need_base_url = ps.need_base_url;
+    let (need_name, need_base_url) = (ps.need_name, ps.need_base_url);
     tui.pending_setup = Some(ps);
-    if need_base_url {
+    if need_name {
+        tui.open_input_modal(tuiapp::InputModal::new(
+            "Provider name — custom",
+            "Letters, digits, '-', '_' and '.' only. Leave blank to save as custom.",
+            false,
+        ));
+        tui.set_status("custom: enter provider name (blank = custom)");
+    } else if need_base_url {
         tui.open_input_modal(tuiapp::InputModal::new(
             "Base URL — custom",
             "Paste the full OpenAI-compatible base URL (e.g. https://api.example.com/v1) and press Enter.",
@@ -4340,8 +4385,16 @@ fn mask_key(key: &str) -> String {
 /// Prepend the manual-entry option to any model list so hidden/new models
 /// that are absent from the catalog can still be typed by id.
 fn with_manual_model_entry(mut models: Vec<String>) -> Vec<String> {
-    models.truncate(200);
+    models.truncate(MAX_MODEL_ROWS);
     models.insert(0, MANUAL_MODEL_ITEM.into());
+    models
+}
+
+/// Union the provider's own `/models` result with the supplemental catalog.
+fn merge_models(mut models: Vec<String>, extra: Vec<String>) -> Vec<String> {
+    models.extend(extra);
+    models.sort();
+    models.dedup();
     models
 }
 
@@ -4397,7 +4450,7 @@ fn model_picker_rows(
     if !free.is_empty() {
         rows.push(PickerRow::header("Free"));
         for (name, models) in free {
-            for model in models.iter().take(200) {
+            for model in models.iter().take(MAX_MODEL_ROWS) {
                 rows.push(model_picker_row(
                     name,
                     model,
@@ -4415,7 +4468,7 @@ fn model_picker_rows(
         } else {
             format!("{name} — catalog unavailable")
         }));
-        for model in models.iter().take(200) {
+        for model in models.iter().take(MAX_MODEL_ROWS) {
             rows.push(model_picker_row(
                 name,
                 model,
@@ -5566,6 +5619,46 @@ mod tests {
     }
 
     #[test]
+    fn blank_custom_provider_name_defaults_to_custom() {
+        assert_eq!(provider_name_or_default("  ").unwrap(), "custom");
+        assert_eq!(
+            provider_name_or_default(" my-provider ").unwrap(),
+            "my-provider"
+        );
+        assert!(provider_name_or_default("bad name").is_err());
+    }
+
+    #[test]
+    fn merge_models_unions_and_dedupes() {
+        let got = merge_models(
+            vec!["b".into(), "a".into()],
+            vec!["a".into(), "c".into()],
+        );
+        assert_eq!(got, vec!["a", "b", "c"]);
+    }
+
+    #[test]
+    fn model_picker_keeps_catalogs_larger_than_200() {
+        let mut models: Vec<String> = (0..350).map(|i| format!("model-{i:03}")).collect();
+        models.push("extra-model".into());
+        let providers = vec![("openrouter".to_string(), models.clone(), true)];
+        let rows = model_picker_rows("openrouter", "model-000", &[], &[], &providers);
+        assert!(
+            rows.iter().any(|r| r.label == "model-349"),
+            "catalog must not be cut at 200"
+        );
+        assert!(
+            rows.iter().any(|r| r.label == "extra-model"),
+            "models past the old cap must stay visible"
+        );
+
+        let items = with_manual_model_entry(models);
+        assert_eq!(items.len(), 352);
+        assert_eq!(items[0], MANUAL_MODEL_ITEM);
+        assert!(items.iter().any(|m| m == "extra-model"));
+    }
+
+    #[test]
     fn sidebar_command_sets_and_toggles_visibility() {
         let mut tui = Tui::new();
         let (tx, rx) = std::sync::mpsc::channel();
@@ -5660,12 +5753,4 @@ mod tests {
         assert_eq!(replay.len(), 1);
     }
 
-    #[test]
-    fn placeholder_keys_are_flagged() {
-        for k in ["", "<key>", "sk-test-invalid", "changeme", "YOUR-KEY"] {
-            assert!(placeholder_key(k), "should flag: {k}");
-        }
-        // A real-looking OpenRouter key must not be flagged.
-        assert!(!placeholder_key("sk-or-v1-abc123def4567890"));
-    }
 }

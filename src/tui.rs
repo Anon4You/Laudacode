@@ -796,13 +796,16 @@ pub struct ProviderSetup {
     pub base_url: String,
     /// Set once the key modal has been answered (Add only).
     pub api_key: Option<String>,
-    /// True when a custom provider still needs its base_url entered first.
+    /// True when the provider name still needs to be entered (custom only).
+    pub need_name: bool,
+    /// True when a custom provider still needs its base_url entered.
     pub need_base_url: bool,
 }
 
 impl ProviderSetup {
     pub fn add(key: &str, base_url: &str) -> Self {
-        // A custom preset ships with no base_url — collect it as a first step.
+        // A custom preset ships with no base_url — collect a name and the URL
+        // as the first steps. Blank name keeps the "custom" default.
         let need_base_url = base_url.trim().is_empty();
         Self {
             kind: SetupKind::Add,
@@ -813,6 +816,7 @@ impl ProviderSetup {
                 base_url.to_string()
             },
             api_key: None,
+            need_name: need_base_url,
             need_base_url,
         }
     }
@@ -823,6 +827,7 @@ impl ProviderSetup {
             name: name.to_string(),
             base_url: String::new(),
             api_key: None,
+            need_name: false,
             need_base_url: false,
         }
     }
@@ -908,6 +913,20 @@ impl Picker {
                 return;
             }
         }
+    }
+
+    fn scroll_selection(&mut self, delta: isize) {
+        let idxs: Vec<usize> = self
+            .filtered()
+            .into_iter()
+            .filter(|i| !self.items[*i].header)
+            .collect();
+        if idxs.is_empty() {
+            return;
+        }
+        let pos = idxs.iter().position(|i| *i == self.selected).unwrap_or(0) as isize;
+        let next = (pos + delta).clamp(0, idxs.len() as isize - 1) as usize;
+        self.selected = idxs[next];
     }
 }
 
@@ -1018,6 +1037,8 @@ pub struct Tui {
     tap_targets: Vec<(Rect, Tap)>,
     /// Row of the previous mouse event — drives finger-drag scrolling.
     last_mouse_row: Option<u16>,
+    /// A finger drag happened while a picker was open; suppress the tap.
+    picker_dragged: bool,
 }
 
 /// Identity + counters rendered in the wide-terminal side dashboard.
@@ -1229,6 +1250,7 @@ impl Tui {
             last_at_popup: None,
             tap_targets: Vec::new(),
             last_mouse_row: None,
+            picker_dragged: false,
         }
     }
 
@@ -3768,14 +3790,28 @@ impl Tui {
     /// host to run (e.g. confirming a tapped picker row), or `None` when the
     /// event was consumed purely by the TUI (scrolling, caret placement).
     pub fn on_mouse(&mut self, me: MouseEvent) -> Option<Action> {
-        // Touch swipes and mouse wheels both arrive as scroll events.
+        // Touch swipes and mouse wheels both arrive as scroll events. An
+        // open picker is modal, so they move its selection instead of the
+        // transcript underneath.
         match me.kind {
             MouseEventKind::ScrollUp => {
-                self.page_up(3);
+                if self.picker.is_some() {
+                    if let Some(p) = self.picker.as_mut() {
+                        p.scroll_selection(-3);
+                    }
+                } else {
+                    self.page_up(3);
+                }
                 return None;
             }
             MouseEventKind::ScrollDown => {
-                self.page_down(3);
+                if self.picker.is_some() {
+                    if let Some(p) = self.picker.as_mut() {
+                        p.scroll_selection(3);
+                    }
+                } else {
+                    self.page_down(3);
+                }
                 return None;
             }
             MouseEventKind::ScrollRight | MouseEventKind::ScrollLeft => return None,
@@ -3786,23 +3822,41 @@ impl Tui {
         // scroll by the vertical delta while it stays down. Termux reports a
         // finger drag as Down + Moved, so watch for both.
         match me.kind {
-            MouseEventKind::Down(MouseButton::Left) | MouseEventKind::Moved => {
+            MouseEventKind::Down(MouseButton::Left) => {
+                self.last_mouse_row = Some(me.row);
+                self.picker_dragged = false;
+                return None;
+            }
+            MouseEventKind::Moved => {
                 if let Some(prev_row) = self.last_mouse_row.replace(me.row) {
                     let delta = me.row as isize - prev_row as isize;
-                    if delta > 0 {
-                        self.page_down(delta as usize);
-                    } else if delta < 0 {
-                        self.page_up((-delta) as usize);
+                    if delta != 0 {
+                        if self.picker.is_some() {
+                            self.picker_dragged = true;
+                            if let Some(p) = self.picker.as_mut() {
+                                p.scroll_selection(delta);
+                            }
+                        } else if delta > 0 {
+                            self.page_down(delta as usize);
+                        } else {
+                            self.page_up((-delta) as usize);
+                        }
                     }
                 }
                 return None;
             }
             MouseEventKind::Up(MouseButton::Left) => {
-                // Drag ends; the tap below may still trigger an action.
+                // A drag must not also fire the row it ended on.
                 self.last_mouse_row = None;
+                if self.picker.is_some() && self.picker_dragged {
+                    self.picker_dragged = false;
+                    return None;
+                }
+                self.picker_dragged = false;
             }
             MouseEventKind::Up(_) => {
                 self.last_mouse_row = None;
+                self.picker_dragged = false;
                 return None;
             }
             _ => {}
@@ -4332,6 +4386,16 @@ mod tests {
     }
 
     #[test]
+    fn custom_provider_setup_asks_for_a_name_first() {
+        let custom = ProviderSetup::add("custom", "");
+        assert!(custom.need_name);
+        assert!(custom.need_base_url);
+        let preset = ProviderSetup::add("openrouter", "https://openrouter.ai/api/v1");
+        assert!(!preset.need_name);
+        assert!(!preset.need_base_url);
+    }
+
+    #[test]
     fn exit_alias_is_suggested() {
         let mut tui = Tui::new();
         tui.input = "/ex".into();
@@ -4630,6 +4694,47 @@ mod tests {
         t.on_mouse(mouse(MouseEventKind::ScrollRight, 0, 0));
         t.on_mouse(mouse(MouseEventKind::ScrollLeft, 0, 0));
         assert_eq!(t.scroll, 10, "horizontal scroll must do nothing");
+    }
+
+    #[test]
+    fn picker_wheel_and_touch_drag_scroll_selection() {
+        let mut t = Tui::new();
+        t.push(Entry::Info("line".into()));
+        t.scroll = 10;
+        t.open_picker_rows(
+            "models",
+            vec![
+                PickerRow::header("Recent"),
+                PickerRow::new("m0", "p"),
+                PickerRow::new("m1", "p"),
+                PickerRow::header("Free"),
+                PickerRow::new("m2", "p"),
+                PickerRow::new("m3", "p"),
+            ],
+        );
+        assert_eq!(t.picker.as_ref().unwrap().selected, 1);
+
+        t.on_mouse(mouse(MouseEventKind::ScrollDown, 10, 10));
+        assert_eq!(
+            t.picker.as_ref().unwrap().selected,
+            5,
+            "wheel must move the picker selection, not the transcript"
+        );
+        assert_eq!(t.scroll, 10, "transcript must stay put behind the picker");
+
+        t.on_mouse(mouse(MouseEventKind::ScrollUp, 10, 10));
+        assert_eq!(t.picker.as_ref().unwrap().selected, 1);
+
+        t.on_mouse(mouse(MouseEventKind::Down(MouseButton::Left), 10, 10));
+        t.on_mouse(mouse(MouseEventKind::Moved, 10, 12));
+        assert_eq!(
+            t.picker.as_ref().unwrap().selected,
+            4,
+            "touch drag must scroll by its row delta"
+        );
+        let action = t.on_mouse(mouse(MouseEventKind::Up(MouseButton::Left), 10, 12));
+        assert!(action.is_none(), "a drag must not select the row it ends on");
+        assert!(t.picker.is_some(), "the picker stays open after scrolling");
     }
 
     #[test]

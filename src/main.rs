@@ -2,6 +2,7 @@ mod agent;
 mod agents;
 mod api;
 mod budget;
+mod catalog;
 mod child_env;
 mod cli;
 mod config;

@@ -362,6 +362,10 @@ pub struct ChatClient {
     /// Transport kind: "openai" (default) or a built-in free provider
     /// ("aitopia" and "powerbrain").
     kind: String,
+    /// Set when the server rejects tool calling (e.g. vLLM without
+    /// `--enable-auto-tool-choice`). Later turns skip `tools` so chat keeps
+    /// working; switching provider rebuilds the client and clears it.
+    tools_unsupported: std::sync::Arc<std::sync::atomic::AtomicBool>,
 }
 
 #[derive(Default, serde::Deserialize)]
@@ -760,6 +764,7 @@ impl ChatClient {
             reasoning_effort,
             max_retries: DEFAULT_MAX_RETRIES,
             kind: kind.to_string(),
+            tools_unsupported: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
         })
     }
 
@@ -872,12 +877,16 @@ impl ChatClient {
         if is_cancelled(cancel) {
             bail!("cancelled");
         }
+        let tools_enabled = !tools.is_empty()
+            && !self
+                .tools_unsupported
+                .load(std::sync::atomic::Ordering::Relaxed);
         let mut body = serde_json::json!({
             "model": model,
             "messages": messages,
             "stream": true,
         });
-        if !tools.is_empty() {
+        if tools_enabled {
             body["tools"] = serde_json::to_value(tools)?;
         }
         // Reasoning params are dialect-aware: the OpenRouter extension and
@@ -897,7 +906,7 @@ impl ChatClient {
         }
 
         let url = self.chat_url();
-        let resp = {
+        let mut resp = {
             let mut notice = |msg: String| on_event(StreamEvent::Notice(msg));
             self.send_with_retry(
                 || Ok(self.http.post(&url).headers(self.headers()?).json(&body)),
@@ -920,40 +929,52 @@ impl ChatClient {
                 .and_then(|v| v.to_str().ok())
                 .map(str::to_string);
             let text = resp.text().await.unwrap_or_default();
-            let msg = serde_json::from_str::<ApiErrorBody>(&text)
-                .ok()
-                .and_then(|b| {
-                    b.error
-                        .and_then(|e| {
-                            e.get("message")
-                                .and_then(|m| m.as_str().map(|s| s.to_string()))
-                        })
-                        .or(b.message)
-                })
-                .unwrap_or_else(|| {
-                    if text.is_empty() {
-                        format!("HTTP {status}")
-                    } else {
-                        text.chars().take(500).collect()
-                    }
-                });
-            let mut err = format!("API error ({status}): {msg}");
-            match status.as_u16() {
-                401 | 403 => err.push_str(
-                    "\nhint: the API key was rejected or missing.\n  \
-                     - check it: `laudacode provider list`, or `/provider show` in the TUI\n  \
-                     - fix it:   `laudacode provider edit <name>`\n  \
-                     - or export OPENAI_API_KEY before launching",
-                ),
-                404 => err.push_str("\nhint: wrong base_url or unknown model for this provider."),
-                429 => err.push_str(&format!(
-                    "\nhint: rate limited after {} attempts{}.",
-                    self.max_retries + 1,
-                    rate_limit_hint(resp_retry_after.as_deref())
-                )),
-                _ => {}
+            let msg = api_error_message(&text, status);
+            if tools_enabled && is_tool_choice_rejection(status, &msg) {
+                self.tools_unsupported
+                    .store(true, std::sync::atomic::Ordering::Relaxed);
+                on_event(StreamEvent::Notice(
+                    "server rejected tool calling; continuing without tools. \
+                     For vLLM, start with --enable-auto-tool-choice --tool-call-parser <parser>."
+                        .to_string(),
+                ));
+                if let Some(obj) = body.as_object_mut() {
+                    obj.remove("tools");
+                }
+                let mut notice = |msg: String| on_event(StreamEvent::Notice(msg));
+                resp = self
+                    .send_with_retry(
+                        || Ok(self.http.post(&url).headers(self.headers()?).json(&body)),
+                        Some(&mut notice),
+                        cancel,
+                    )
+                    .await?;
+                if is_cancelled(cancel) {
+                    bail!("cancelled");
+                }
+                if !resp.status().is_success() {
+                    let status = resp.status();
+                    let retry_after: Option<String> = resp
+                        .headers()
+                        .get(reqwest::header::RETRY_AFTER)
+                        .and_then(|v| v.to_str().ok())
+                        .map(str::to_string);
+                    let text = resp.text().await.unwrap_or_default();
+                    return Err(api_error(
+                        status,
+                        api_error_message(&text, status),
+                        retry_after.as_deref(),
+                        self.max_retries,
+                    ));
+                }
+            } else {
+                return Err(api_error(
+                    status,
+                    msg,
+                    resp_retry_after.as_deref(),
+                    self.max_retries,
+                ));
             }
-            bail!("{err}");
         }
 
         let mut stream = resp.bytes_stream();
@@ -1614,6 +1635,67 @@ fn is_retryable_status(s: reqwest::StatusCode) -> bool {
     matches!(s.as_u16(), 408 | 409 | 429 | 500 | 502 | 503 | 504 | 529)
 }
 
+/// A 400 that says the endpoint cannot do tool calling at all. vLLM emits this
+/// when it was started without `--enable-auto-tool-choice`/`--tool-call-parser`;
+/// retrying without `tools` turns a dead end into a working chat.
+fn is_tool_choice_rejection(status: reqwest::StatusCode, msg: &str) -> bool {
+    if status != reqwest::StatusCode::BAD_REQUEST {
+        return false;
+    }
+    let msg = msg.to_ascii_lowercase();
+    msg.contains("tool choice")
+        || msg.contains("tool_choice")
+        || msg.contains("tool-call-parser")
+        || msg.contains("tool calling")
+}
+
+/// Parse a provider's error body into the most specific message available.
+fn api_error_message(text: &str, status: reqwest::StatusCode) -> String {
+    serde_json::from_str::<ApiErrorBody>(text)
+        .ok()
+        .and_then(|b| {
+            b.error
+                .and_then(|e| {
+                    e.get("message")
+                        .and_then(|m| m.as_str().map(|s| s.to_string()))
+                })
+                .or(b.message)
+        })
+        .unwrap_or_else(|| {
+            if text.is_empty() {
+                format!("HTTP {status}")
+            } else {
+                text.chars().take(500).collect()
+            }
+        })
+}
+
+/// Build the user-facing error for a non-success response.
+fn api_error(
+    status: reqwest::StatusCode,
+    msg: String,
+    retry_after: Option<&str>,
+    max_retries: usize,
+) -> anyhow::Error {
+    let mut err = format!("API error ({status}): {msg}");
+    match status.as_u16() {
+        401 | 403 => err.push_str(
+            "\nhint: the API key was rejected or missing.\n  \
+             - check it: `laudacode provider list`, or `/provider show` in the TUI\n  \
+             - fix it:   `laudacode provider edit <name>`\n  \
+             - or export OPENAI_API_KEY before launching",
+        ),
+        404 => err.push_str("\nhint: wrong base_url or unknown model for this provider."),
+        429 => err.push_str(&format!(
+            "\nhint: rate limited after {} attempts{}.",
+            max_retries + 1,
+            rate_limit_hint(retry_after)
+        )),
+        _ => {}
+    }
+    anyhow::anyhow!("{err}")
+}
+
 /// How long to wait before retrying a throttled request. Honors `Retry-After`
 /// as delta-seconds, capped at 60s so a hostile or stale header can't hang the
 /// agent, then falls back to exponential backoff.
@@ -1867,6 +1949,44 @@ mod tests {
         (format!("http://{addr}/v1"), handle)
     }
 
+    fn spawn_recording_server(
+        responses: Vec<String>,
+    ) -> (
+        String,
+        std::thread::JoinHandle<()>,
+        std::sync::Arc<std::sync::Mutex<Vec<String>>>,
+    ) {
+        use std::io::{Read, Write};
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind");
+        let addr = listener.local_addr().expect("addr");
+        let bodies = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let seen = std::sync::Arc::clone(&bodies);
+        let handle = std::thread::spawn(move || {
+            for resp in responses {
+                let Ok((mut sock, _)) = listener.accept() else {
+                    break;
+                };
+                let mut buf = [0u8; 8192];
+                let n = sock.read(&mut buf).unwrap_or(0);
+                seen.lock()
+                    .unwrap()
+                    .push(String::from_utf8_lossy(&buf[..n]).to_string());
+                let _ = sock.write_all(resp.as_bytes());
+                let _ = sock.flush();
+            }
+        });
+        (format!("http://{addr}/v1"), handle, bodies)
+    }
+
+    fn tool_choice_rejected() -> String {
+        let body = r#"{"error":{"message":"\"auto\" tool choice requires --enable-auto-tool-choice and --tool-call-parser to be set"}}"#;
+        format!(
+            "HTTP/1.1 400 Bad Request\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+            body.len(),
+            body
+        )
+    }
+
     fn sse_ok(content: &str) -> String {
         let body = format!(
             "data: {}\n\ndata: [DONE]\n\n",
@@ -2026,6 +2146,77 @@ mod tests {
         assert_eq!(seen.len(), 2, "one notice per retry: {seen:?}");
         assert!(seen[0].contains("rate limited"), "{seen:?}");
         assert!(seen[0].contains("429"), "{seen:?}");
+    }
+
+    #[test]
+    fn only_tool_choice_rejections_trigger_the_fallback() {
+        let bad = reqwest::StatusCode::BAD_REQUEST;
+        assert!(is_tool_choice_rejection(
+            bad,
+            "\"auto\" tool choice requires --enable-auto-tool-choice and --tool-call-parser"
+        ));
+        assert!(is_tool_choice_rejection(
+            bad,
+            "this model does not support tool calling"
+        ));
+        assert!(!is_tool_choice_rejection(bad, "invalid model"));
+        assert!(!is_tool_choice_rejection(
+            reqwest::StatusCode::INTERNAL_SERVER_ERROR,
+            "\"auto\" tool choice requires --enable-auto-tool-choice"
+        ));
+    }
+
+    #[tokio::test]
+    async fn tool_rejection_retries_without_tools_and_remembers_it() {
+        let (url, server, bodies) = spawn_recording_server(vec![
+            tool_choice_rejected(),
+            sse_ok("plain"),
+            sse_ok("again"),
+        ]);
+        let c = ChatClient::new(&url, "k", &Default::default(), None, "openai").expect("client");
+        let tool = ToolDef {
+            r#type: "function",
+            function: FunctionDef {
+                name: "list_dir".into(),
+                description: "List files".into(),
+                parameters: serde_json::json!({"type":"object","properties":{}}),
+            },
+        };
+        let notices = std::cell::RefCell::new(Vec::new());
+        let turn = c
+            .stream_chat(
+                "m",
+                &[Message::user("hi")],
+                std::slice::from_ref(&tool),
+                |ev| {
+                    if let StreamEvent::Notice(n) = ev {
+                        notices.borrow_mut().push(n);
+                    }
+                },
+                None,
+            )
+            .await
+            .expect("retries without tools");
+        assert_eq!(turn.content, "plain");
+        let seen = notices.borrow();
+        assert!(
+            seen.iter().any(|n| n.contains("without tools")),
+            "{seen:?}"
+        );
+        drop(seen);
+
+        let turn = c
+            .stream_chat("m", &[Message::user("hi")], &[tool], |_| {}, None)
+            .await
+            .expect("later turns skip tools");
+        assert_eq!(turn.content, "again");
+
+        server.join().expect("server finished");
+        let bodies = bodies.lock().unwrap();
+        assert_eq!(bodies.len(), 3, "{bodies:?}");
+        assert!(bodies[0].contains("\"tools\""), "{}", bodies[0]);
+        assert!(!bodies[1].contains("\"tools\""), "{}", bodies[1]);
+        assert!(!bodies[2].contains("\"tools\""), "{}", bodies[2]);
     }
 
     #[tokio::test]
