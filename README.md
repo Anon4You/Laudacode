@@ -1,4 +1,4 @@
-<img width="150" height="150" align="left" style="float: left; margin: 0 10px 0 0;" alt="Laudacode logo" src="img/logo.png">
+<img width="150" height="150" align="left" hspace="10" style="float: left; margin: 0 10px 0 0;" alt="Laudacode logo" src="img/logo.png">
 
 # Laudacode
 
