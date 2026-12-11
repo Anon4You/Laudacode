@@ -36,15 +36,15 @@ my-plugin/
 └── commands/<name>.md
 ```
 
-OpenCode-style packages work unchanged: `.opencode/skills/<name>/SKILL.md`
-and `.opencode/command/<name>.md` are also discovered when the plain
-`skills/` or `commands/` directories are absent. That is the layout
-`@dietrichgebert/ponytail` uses.
+Packages that ship the same files under `.laudacode/` work too:
+`.laudacode/skills/<name>/SKILL.md` and `.laudacode/command/<name>.md`.
+That layout is what `@dietrichgebert/ponytail` uses. Older packages keep
+their files in a differently named folder; it is renamed to `.laudacode/`
+inside Laudacode's plugin store on first read, so nothing is lost.
 
-Laudacode never reads OpenCode's own config or cache (`~/.config/opencode`,
-`~/.cache/opencode`, `opencode.jsonc`). The `.opencode/` path above is read
-only *inside the installed plugin package*, and any manifest path that
-escapes the package (including through a symlink) is rejected.
+Paths are only ever read *inside the installed plugin package*, and any
+manifest path that escapes the package (including through a symlink) is
+rejected.
 
 `package.json` can point elsewhere inside the package:
 

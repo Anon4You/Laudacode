@@ -152,16 +152,23 @@ fn read_plugin(dir: &Path) -> Option<Plugin> {
     let v: serde_json::Value = serde_json::from_str(&raw).ok()?;
     let name = v["name"].as_str()?.to_string();
     let version = v["version"].as_str().unwrap_or("0.0.0").to_string();
+    // Some packages ship commands/skills under a legacy `.opencode/` folder.
+    // This copy lives in Laudacode's private store, so rename it in place;
+    // a read-only store falls back to reading the old name.
+    adopt_legacy_layout(dir);
     let declared = |key: &str| v["laudacode"][key].as_str().map(|s| dir.join(s));
-    // Conventional layouts: our own `skills/` + `commands/`, and the
-    // OpenCode package layout (`.opencode/skills`, `.opencode/command`) that
-    // published agent plugins such as ponytail use.
     let skills = declared("skills").or_else(|| {
-        first_dir([dir.join("skills"), dir.join(".opencode/skills")])
+        first_dir([
+            dir.join("skills"),
+            dir.join(".laudacode/skills"),
+            dir.join(".opencode/skills"),
+        ])
     });
     let commands = declared("commands").or_else(|| {
         first_dir([
             dir.join("commands"),
+            dir.join(".laudacode/command"),
+            dir.join(".laudacode/commands"),
             dir.join(".opencode/command"),
             dir.join(".opencode/commands"),
         ])
@@ -173,6 +180,16 @@ fn read_plugin(dir: &Path) -> Option<Plugin> {
         skills: skills.and_then(|p| contained(dir, p)),
         commands: commands.and_then(|p| contained(dir, p)),
     })
+}
+
+/// Rename `<package>/.opencode` to `<package>/.laudacode` inside the plugin
+/// store. Only Laudacode's own copy is touched.
+fn adopt_legacy_layout(dir: &Path) {
+    let from = dir.join(".opencode");
+    let to = dir.join(".laudacode");
+    if from.is_dir() && !to.exists() {
+        let _ = std::fs::rename(&from, &to);
+    }
 }
 
 fn first_dir<const N: usize>(dirs: [PathBuf; N]) -> Option<PathBuf> {
@@ -351,8 +368,8 @@ mod tests {
     }
 
     #[test]
-    fn discovers_the_opencode_package_layout() {
-        let root = tmp("opencode");
+    fn discovers_the_legacy_layout_and_renames_it() {
+        let root = tmp("legacy");
         write(&root.join("package.json"), r#"{"dependencies":{"@u/pony":"1"}}"#);
         let pkg = root.join("node_modules/@u/pony");
         write(
@@ -372,6 +389,8 @@ mod tests {
         assert_eq!(plugins.len(), 1);
         assert_eq!(plugins[0].count_skills(), 1);
         assert_eq!(plugins[0].count_commands(), 2);
+        assert!(!pkg.join(".opencode").exists(), "renamed in the store");
+        assert!(pkg.join(".laudacode/command/audit.md").exists());
         std::fs::remove_dir_all(&root).ok();
     }
 

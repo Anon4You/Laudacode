@@ -367,8 +367,8 @@ mod tests {
         assert_eq!(Skill::dir_name(&bare.path), "bare");
     }
 
-    /// The `description: >` folded scalar used by real skill files (the
-    /// opencode format). A line-by-line read yields ">" as the description
+    /// The `description: >` folded scalar used by real skill files. A
+    /// line-by-line read yields ">" as the description
     /// and silently discards the prose — the picker then shows every skill
     /// as ">".
     #[test]
