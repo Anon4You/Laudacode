@@ -5145,13 +5145,22 @@ pub fn leave_tui() {
     );
 }
 
+/// A bare `Terminal` assumes the screen is blank, so its first diff skips
+/// cells that already match. Clear first: a fresh `Terminal` is created for
+/// every `run_tui`/`draw_once`, and without this a dismissed startup modal
+/// stays on screen wherever the next frame is empty.
+fn new_terminal<B: ratatui::backend::Backend>(backend: B) -> std::io::Result<ratatui::Terminal<B>> {
+    let mut terminal = ratatui::Terminal::new(backend)?;
+    terminal.clear()?;
+    Ok(terminal)
+}
+
 /// Repaint the current state once, without entering the event loop. Startup
 /// gates use this so a dismissed dialog leaves the screen before slower
 /// setup (file walk, MCP/LSP connect) starts.
 pub fn draw_once(tui: &mut Tui) -> anyhow::Result<()> {
-    let mut terminal =
-        ratatui::Terminal::new(ratatui::backend::CrosstermBackend::new(std::io::stdout()))
-            .map_err(|e| anyhow::anyhow!("terminal init failed: {e}"))?;
+    let mut terminal = new_terminal(ratatui::backend::CrosstermBackend::new(std::io::stdout()))
+        .map_err(|e| anyhow::anyhow!("terminal init failed: {e}"))?;
     terminal
         .draw(|f| tui.draw(f))
         .map_err(|e| anyhow::anyhow!("draw failed: {e}"))?;
@@ -5171,9 +5180,8 @@ where
     // Seed once; afterwards the subtitle is live state that provider/model
     // switches update (see ProviderSwitched handling in repl).
     tui.subtitle = subtitle;
-    let mut terminal =
-        ratatui::Terminal::new(ratatui::backend::CrosstermBackend::new(std::io::stdout()))
-            .map_err(|e| anyhow::anyhow!("terminal init failed: {e}"))?;
+    let mut terminal = new_terminal(ratatui::backend::CrosstermBackend::new(std::io::stdout()))
+        .map_err(|e| anyhow::anyhow!("terminal init failed: {e}"))?;
 
     loop {
         terminal
@@ -6735,6 +6743,29 @@ mod tests {
             .find(|s| s.content.contains("extra"))
             .unwrap();
         assert_eq!(extra_span.style.bg, Some(crate::theme::get().add_bg));
+    }
+
+    #[test]
+    fn fresh_terminal_repaints_over_stale_screen() {
+        use ratatui::backend::TestBackend;
+        let backend = TestBackend::new(24, 3);
+        let mut trust = new_terminal(backend).unwrap();
+        trust
+            .draw(|f| f.render_widget(Paragraph::new("stale trust modal"), f.area()))
+            .unwrap();
+        // The next startup repaint wraps the same (stale) screen in a fresh
+        // Terminal; clear() must make it write every cell again.
+        let mut main = new_terminal(trust.backend().clone()).unwrap();
+        main.draw(|f| f.render_widget(Paragraph::new(""), f.area()))
+            .unwrap();
+        assert!(
+            main.backend()
+                .buffer()
+                .content()
+                .iter()
+                .all(|c| c.symbol() == " "),
+            "old modal pixels survived the repaint"
+        );
     }
 
     #[test]
