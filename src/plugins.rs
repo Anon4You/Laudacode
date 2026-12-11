@@ -153,8 +153,19 @@ fn read_plugin(dir: &Path) -> Option<Plugin> {
     let name = v["name"].as_str()?.to_string();
     let version = v["version"].as_str().unwrap_or("0.0.0").to_string();
     let declared = |key: &str| v["laudacode"][key].as_str().map(|s| dir.join(s));
-    let skills = declared("skills").or_else(|| Some(dir.join("skills")));
-    let commands = declared("commands").or_else(|| Some(dir.join("commands")));
+    // Conventional layouts: our own `skills/` + `commands/`, and the
+    // OpenCode package layout (`.opencode/skills`, `.opencode/command`) that
+    // published agent plugins such as ponytail use.
+    let skills = declared("skills").or_else(|| {
+        first_dir([dir.join("skills"), dir.join(".opencode/skills")])
+    });
+    let commands = declared("commands").or_else(|| {
+        first_dir([
+            dir.join("commands"),
+            dir.join(".opencode/command"),
+            dir.join(".opencode/commands"),
+        ])
+    });
     Some(Plugin {
         name,
         version,
@@ -162,6 +173,10 @@ fn read_plugin(dir: &Path) -> Option<Plugin> {
         skills: skills.and_then(|p| contained(dir, p)),
         commands: commands.and_then(|p| contained(dir, p)),
     })
+}
+
+fn first_dir<const N: usize>(dirs: [PathBuf; N]) -> Option<PathBuf> {
+    dirs.into_iter().find(|p| p.is_dir())
 }
 
 /// Return `path` only when it resolves inside `dir`; rejects `../` escapes
@@ -332,6 +347,31 @@ mod tests {
         assert_eq!(plugins[0].count_commands(), 1);
         assert_eq!(plugins[1].count_skills(), 1);
         assert_eq!(plugins[1].count_commands(), 0);
+        std::fs::remove_dir_all(&root).ok();
+    }
+
+    #[test]
+    fn discovers_the_opencode_package_layout() {
+        let root = tmp("opencode");
+        write(&root.join("package.json"), r#"{"dependencies":{"@u/pony":"1"}}"#);
+        let pkg = root.join("node_modules/@u/pony");
+        write(
+            &pkg.join("package.json"),
+            r#"{"name":"@u/pony","version":"5.3.3"}"#,
+        );
+        write(&pkg.join("skills/one/SKILL.md"), "body\n");
+        write(
+            &pkg.join(".opencode/command/review.md"),
+            "---\ndescription: review\n---\nbody\n",
+        );
+        write(
+            &pkg.join(".opencode/command/audit.md"),
+            "---\ndescription: audit\n---\nbody\n",
+        );
+        let plugins = installed_in(&root);
+        assert_eq!(plugins.len(), 1);
+        assert_eq!(plugins[0].count_skills(), 1);
+        assert_eq!(plugins[0].count_commands(), 2);
         std::fs::remove_dir_all(&root).ok();
     }
 

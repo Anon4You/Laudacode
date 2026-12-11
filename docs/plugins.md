@@ -36,6 +36,11 @@ my-plugin/
 └── commands/<name>.md
 ```
 
+OpenCode-style packages work unchanged: `.opencode/skills/<name>/SKILL.md`
+and `.opencode/command/<name>.md` are also discovered when the plain
+`skills/` or `commands/` directories are absent. That is the layout
+`@dietrichgebert/ponytail` uses.
+
 `package.json` can point elsewhere inside the package:
 
 ```json
