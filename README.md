@@ -1,6 +1,4 @@
-<div align="center">
-
-<img src="img/logo.png" alt="Laudacode logo" width="160" />
+<img width="150" height="150" align="left" style="float: left; margin: 0 10px 0 0;" alt="Laudacode logo" src="img/logo.png">
 
 # Laudacode
 
@@ -16,13 +14,18 @@ and it runs on Linux and macOS too.
 [![Size](https://img.shields.io/badge/binary-~7%20MB-8b5cf6?style=flat-square)](docs/installation.md)
 [![Platforms](https://img.shields.io/badge/platform-Android%2FTermux%20%7C%20Linux%20%7C%20macOS-3ddc84?style=flat-square&logo=android&logoColor=white)](docs/installation.md)
 
-</div>
+<details>
+<summary><b>See screenshot</b></summary>
+
+<br />
 
 <p align="center">
   <img src="img/screenshot.jpg" alt="Laudacode interactive terminal interface" width="720" />
   <br />
   <sub>Laudacode on Termux: streaming responses, tool calls, colored diffs, and diagnostics in one terminal.</sub>
 </p>
+
+</details>
 
 ## Overview
 
