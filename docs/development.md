@@ -34,6 +34,7 @@ laudacode exec "list the files in this directory"
 | `src/permissions.rs` | Allow/ask/deny rule engine |
 | `src/mcp.rs`, `src/lsp.rs` | Stdio MCP and LSP clients |
 | `src/session.rs` | Conversation persistence, resume, archives, checkpoints |
+| `src/plugins.rs` | Global npm plugin store, skill/command discovery |
 | `src/repl.rs`, `src/tui.rs` | Interactive interface and rendering |
 | `src/patch.rs`, `src/diff.rs` | Patch application and unified diffs |
 

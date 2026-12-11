@@ -18,6 +18,7 @@ mod markdown;
 mod mcp;
 mod patch;
 mod permissions;
+mod plugins;
 mod processes;
 mod repl;
 mod session;
@@ -36,7 +37,7 @@ use crossterm::style::Stylize;
 pub const DEFAULT_BASE_URL: &str = "https://api.openai.com/v1";
 
 use agent::ApprovalMode;
-use cli::{Cli, Command, ProviderCmd, SessionCmd};
+use cli::{Cli, Command, PluginCmd, ProviderCmd, SessionCmd};
 use config::{Config, Profile};
 use repl::App;
 use session::Session;
@@ -53,6 +54,7 @@ fn run(mut cli: Cli) -> Result<()> {
     match cli.command.take() {
         Some(Command::Session { cmd }) => session_cli(cmd)?,
         Some(Command::Provider { cmd }) => provider_cli(cmd)?,
+        Some(Command::Plugin { cmd }) => plugin_cli(cmd)?,
         Some(Command::Exec { prompt }) => {
             if cli.resume.is_some() {
                 bail!("resume is interactive-only; use `laudacode --resume <ID>` before starting a task");
@@ -239,6 +241,58 @@ fn interactive(cli: &Cli) -> Result<()> {
         println!("{}", format!("  laudacode --resume {}", exit.id).cyan());
     }
 
+    Ok(())
+}
+
+fn plugin_cli(cmd: PluginCmd) -> Result<()> {
+    match cmd {
+        PluginCmd::Install { spec, global: _ } => {
+            let p = plugins::install(&spec)?;
+            println!(
+                "{} {}@{} — {} skill(s), {} command(s)",
+                "✓ installed".green(),
+                p.name,
+                p.version,
+                p.count_skills(),
+                p.count_commands()
+            );
+            if !p.contributes_anything() {
+                println!(
+                    "{}",
+                    "  this package ships no skills/ or commands/ — it will not add anything"
+                        .yellow()
+                );
+            }
+            println!("  list them with `laudacode plugin list`");
+        }
+        PluginCmd::List => {
+            let list = plugins::installed();
+            if list.is_empty() {
+                println!(
+                    "no plugins installed — `laudacode plugin install <name | @scope/name>`"
+                );
+                return Ok(());
+            }
+            for p in &list {
+                println!(
+                    "{:<28} {:<10} {} skill(s), {} command(s)",
+                    p.name,
+                    p.version,
+                    p.count_skills(),
+                    p.count_commands()
+                );
+            }
+            println!(
+                "\n{} {} — available in every project",
+                "installed in".dark_grey(),
+                plugins::root().display()
+            );
+        }
+        PluginCmd::Remove { name } => {
+            plugins::remove(&name)?;
+            println!("{} {}", "✓ removed".green(), name);
+        }
+    }
     Ok(())
 }
 

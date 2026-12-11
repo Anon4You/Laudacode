@@ -22,6 +22,10 @@ Skills are loaded from:
 
 Use `/skills` to open the searchable picker.
 
+Plugins are npm packages that can ship several skills at once; install one
+with `laudacode plugin install @user/plugin` or `/plugin install @user/plugin`.
+See [Plugins](plugins.md).
+
 ## Related documentation
 
 - [Interactive reference](interactive.md) — slash commands and input prefixes

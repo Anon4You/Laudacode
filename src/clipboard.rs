@@ -6,16 +6,16 @@
 
 use std::io::{IsTerminal, Write};
 
-/// Copy `text` to the system clipboard. Returns the backend that succeeded.
-pub fn copy(text: &str) -> anyhow::Result<&'static str> {
-    let mut osc52 = false;
+/// Copy `text` to the system clipboard.
+pub fn copy(text: &str) -> anyhow::Result<()> {
+    let mut emitted = false;
     let mut stdout = std::io::stdout();
     if stdout.is_terminal() {
         let passthrough =
             std::env::var_os("TMUX").is_some() || std::env::var_os("STY").is_some();
         stdout.write_all(osc52_sequence(text, passthrough).as_bytes())?;
         stdout.flush()?;
-        osc52 = true;
+        emitted = true;
     }
     const BACKENDS: &[(&str, &[&str])] = &[
         ("termux-clipboard-set", &[]),
@@ -41,11 +41,11 @@ pub fn copy(text: &str) -> anyhow::Result<&'static str> {
             }
         }
         if child.wait().map(|s| s.success()).unwrap_or(false) {
-            return Ok(cmd);
+            return Ok(());
         }
     }
-    if osc52 {
-        return Ok("OSC 52");
+    if emitted {
+        return Ok(());
     }
     anyhow::bail!("no clipboard backend — run in a terminal or install wl-clipboard/xclip")
 }

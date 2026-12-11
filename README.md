@@ -94,6 +94,7 @@ See [Quick start](docs/quickstart.md) for provider presets and more examples.
 | [CLI reference](docs/cli.md) | One-shot mode, flags, and exit codes |
 | [Interactive reference](docs/interactive.md) | Slash commands, prefixes, keyboard/touch, sessions |
 | [Skills](docs/skills.md) | Skill format and discovery |
+| [Plugins](docs/plugins.md) | npm packages that add skills and slash commands |
 | [MCP](docs/mcp.md) | Stdio tool servers and resources |
 | [LSP](docs/lsp.md) | Language servers and the `lsp` tool |
 | [Development](docs/development.md) | Build, test, architecture, contributing |

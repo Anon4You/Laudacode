@@ -269,10 +269,11 @@ pub fn parse_unified(text: &str) -> Vec<FileDiff> {
         }
         if !in_hunk {
             if let Some(p) = line.strip_prefix("+++ b/") {
-                f.path = p.to_string();
+                // git appends a tab after paths containing spaces.
+                f.path = p.trim_end_matches('\t').to_string();
             } else if f.path.is_empty() {
                 if let Some(p) = line.strip_prefix("--- a/") {
-                    f.path = p.to_string();
+                    f.path = p.trim_end_matches('\t').to_string();
                 }
             }
         }
@@ -463,6 +464,20 @@ mod tests {
             .lines
             .iter()
             .any(|l| l.text == "+++ b/not-a-header" && l.kind == LineKind::Add));
+    }
+
+    #[test]
+    fn untracked_no_index_path_drops_gits_trailing_tab() {
+        let text = "diff --git a/has space.txt b/has space.txt\n\
+                    new file mode 100644\n\
+                    --- /dev/null\n\
+                    +++ b/has space.txt\t\n\
+                    @@ -0,0 +1 @@\n\
+                    +x\n";
+        let files = parse_unified(text);
+        assert_eq!(files.len(), 1);
+        assert_eq!(files[0].path, "has space.txt");
+        assert_eq!(files[0].added, 1);
     }
 
     #[test]

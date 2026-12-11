@@ -1489,6 +1489,21 @@ pub async fn run_shell(command: &str, cwd: &Path) -> Result<String> {
     run_shell_cancellable(command, cwd, None).await
 }
 
+/// Shell output sized for a UI view rather than a model prompt: `/diff` must
+/// show the whole patch, not the first 8 KiB the tool cap allows.
+pub async fn run_shell_capped(command: &str, cwd: &Path, cap: usize) -> Result<String> {
+    let child = spawn_shell(cwd, command, &[])?;
+    capture_child_capped(
+        child,
+        None,
+        std::time::Duration::from_secs(120),
+        "interrupted while running command",
+        "command",
+        cap,
+    )
+    .await
+}
+
 /// `run_shell` with cooperative cancellation: the `cancel` flag is polled
 /// every 200 ms while the child runs; a set flag kills the process group
 /// (sh + children) and returns an interrupted marker so the agent loop can
@@ -1537,6 +1552,20 @@ async fn capture_child(
     cancel_msg: &str,
     what: &str,
 ) -> Result<String> {
+    capture_child_capped(child, cancel, timeout, cancel_msg, what, MAX_TOOL_OUTPUT).await
+}
+
+/// [`capture_child`] with an explicit output cap. UI views (the `/diff`
+/// viewer) need the whole patch; the agent-facing 8 KiB cap would otherwise
+/// show only its first screenful.
+async fn capture_child_capped(
+    child: tokio::process::Child,
+    cancel: Option<&std::sync::atomic::AtomicBool>,
+    timeout: std::time::Duration,
+    cancel_msg: &str,
+    what: &str,
+    cap: usize,
+) -> Result<String> {
     let mut child = child;
     let mut out_buf = Vec::new();
     let mut err_buf = Vec::new();
@@ -1559,12 +1588,12 @@ async fn capture_child(
         r = tokio::time::timeout(timeout, async {
             let o = async {
                 if let Some(o) = stdout_pipe.as_mut() {
-                    out_buf = read_capped(o).await;
+                    out_buf = read_capped(o, cap).await;
                 }
             };
             let e = async {
                 if let Some(p) = stderr_pipe.as_mut() {
-                    err_buf = read_capped(p).await;
+                    err_buf = read_capped(p, cap).await;
                 }
             };
             let ((), (), status) = tokio::join!(o, e, child.wait());
@@ -1603,12 +1632,12 @@ async fn capture_child(
     let se = String::from_utf8_lossy(&err_buf);
     if !so.trim().is_empty() {
         report.push_str("--- stdout ---\n");
-        report.push_str(&truncate(&so));
+        report.push_str(&truncate_to(&so, cap));
         report.push('\n');
     }
     if !se.trim().is_empty() {
         report.push_str("--- stderr ---\n");
-        report.push_str(&truncate(&se));
+        report.push_str(&truncate_to(&se, cap));
         report.push('\n');
     }
     if so.trim().is_empty() && se.trim().is_empty() {
@@ -1620,10 +1649,10 @@ async fn capture_child(
 /// Drain a pipe to EOF but retain only enough for the tool transcript.
 /// Reading continues after the cap so a chatty child never blocks on a full
 /// pipe; only the stored bytes are bounded.
-async fn read_capped<R: tokio::io::AsyncRead + Unpin>(mut r: R) -> Vec<u8> {
+async fn read_capped<R: tokio::io::AsyncRead + Unpin>(mut r: R, limit: usize) -> Vec<u8> {
     use tokio::io::AsyncReadExt;
-    let limit = MAX_TOOL_OUTPUT + 1;
-    let mut out = Vec::with_capacity(limit);
+    let limit = limit.saturating_add(1);
+    let mut out = Vec::with_capacity(limit.min(1 << 16));
     let mut chunk = [0u8; 8192];
     loop {
         match r.read(&mut chunk).await {
@@ -1795,6 +1824,19 @@ pub(crate) fn truncate(s: &str) -> String {
         t.push_str("\n[output truncated]");
         t
     }
+}
+
+/// Byte-bounded truncation for [`capture_child_capped`]; cuts on a char
+/// boundary so multi-byte output never panics.
+fn truncate_to(s: &str, cap: usize) -> String {
+    if s.len() <= cap {
+        return s.to_string();
+    }
+    let mut end = cap;
+    while end > 0 && !s.is_char_boundary(end) {
+        end -= 1;
+    }
+    format!("{}\n[output truncated]", &s[..end])
 }
 
 const FETCH_LIMIT: usize = 16 * 1024;
@@ -3812,5 +3854,24 @@ mod tests {
         assert_eq!(results[1].0, "Second Result");
         let empty = parse_ddg_results("<html><body>no anchors</body></html>", 5);
         assert!(empty.is_empty());
+    }
+
+    #[test]
+    fn truncated_output_respects_the_byte_cap_and_char_boundaries() {
+        assert_eq!(truncate_to("abc", 10), "abc");
+        assert_eq!(truncate_to("abcdef", 3), "abc\n[output truncated]");
+        // 4 bytes lands inside the second 'é' (2 bytes); back off to 3.
+        assert_eq!(truncate_to("aéé", 4), "aé\n[output truncated]");
+    }
+
+    #[test]
+    fn read_capped_reads_past_the_cap_without_storing_it() {
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .build()
+            .unwrap();
+        let data = [b'x'; 100];
+        let got = rt.block_on(read_capped(&data[..], 10));
+        // One extra byte lets the caller tell "at cap" from "over cap".
+        assert_eq!(got.len(), 11);
     }
 }

@@ -43,14 +43,16 @@ impl Skill {
 
 /// Where skills are looked up, in precedence order (later wins).
 /// 1. `~/.config/laudacode/skills/` (global, all projects)
-/// 2. `<cwd>/.laudacode/skills/` (project-local overrides)
+/// 2. installed plugin `skills/` directories
+/// 3. `<cwd>/.laudacode/skills/` (project-local overrides)
 pub fn skill_dirs(cwd: &Path) -> Vec<PathBuf> {
     // Test/power-user override is respected via Config::dir(); the real
-    // location is ~/.config/laudacode/skills/.
-    vec![
-        crate::config::Config::dir().join("skills"),
-        cwd.join(".laudacode").join("skills"),
-    ]
+    // location is ~/.config/laudacode/skills/. Plugin skills sit between the
+    // global and project shelves, so a project skill can still override one.
+    let mut dirs = vec![crate::config::Config::dir().join("skills")];
+    dirs.extend(crate::plugins::skill_dirs());
+    dirs.push(cwd.join(".laudacode").join("skills"));
+    dirs
 }
 
 /// Scan all skill directories. Project entries override global ones with the
@@ -434,5 +436,32 @@ mod tests {
     fn empty_skill_dirs_yield_no_skills() {
         let sb = Sandbox::new();
         assert!(discover(&sb.cwd).is_empty());
+    }
+
+    #[test]
+    fn plugin_skills_sit_between_global_and_project() {
+        let sb = Sandbox::new();
+        let root = crate::config::Config::dir().join("plugins");
+        std::fs::create_dir_all(&root).unwrap();
+        std::fs::write(
+            root.join("package.json"),
+            r#"{"dependencies":{"demo":"1"}}"#,
+        )
+        .unwrap();
+        let pkg = root.join("node_modules/demo");
+        std::fs::create_dir_all(pkg.join("skills/from-plugin")).unwrap();
+        std::fs::write(pkg.join("package.json"), r#"{"name":"demo","version":"1"}"#).unwrap();
+        std::fs::write(
+            pkg.join("skills/from-plugin/SKILL.md"),
+            "---\nname: from-plugin\ndescription: shipped by a plugin\n---\nbody\n",
+        )
+        .unwrap();
+
+        let dirs = skill_dirs(&sb.cwd);
+        assert_eq!(dirs.len(), 3, "global, plugin, project");
+        assert!(dirs[1].ends_with("plugins/node_modules/demo/skills"));
+        let found = discover(&sb.cwd);
+        assert_eq!(found.len(), 1);
+        assert_eq!(found[0].name, "from-plugin");
     }
 }

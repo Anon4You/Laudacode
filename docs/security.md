@@ -49,8 +49,8 @@ without project markers asks for folder access. The dialog explains that
 Laudacode can read, edit, and run files there, subject to your permission
 settings, and that folder settings can run code automatically.
 
-- `y` trusts the folder and saves the decision in `trusted_folders`.
-- `n` exits without granting access.
+- `y`/`Y` (Yes) trusts the folder and saves the decision in `trusted_folders`.
+- `n`/`N` (No) exits without granting access.
 - A saved path is matched exactly, so trusting one folder does not silently
   trust its children.
 - One-shot runs (`exec` or a direct prompt) refuse an untrusted folder instead

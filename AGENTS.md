@@ -50,7 +50,8 @@ laudacode exec "list the files in this directory"
 | `src/agents.rs`  | specialist sub-agent registry (`delegate` tool) + concurrent sub-agent runner |
 | `src/patch.rs`   | V4A patch parser/applier (`*** Begin Patch` format)                   |
 | `src/session.rs` | conversation persistence (~/.local/share/laudacode/sessions), resume by unique id |
-| `src/clipboard.rs` | `/copy` backends: Termux:API, wl-copy/xclip/xsel/pbcopy, then OSC 52 |
+| `src/plugins.rs` | npm plugin store: global installs with `--ignore-scripts`, manifest/convention discovery, skill + command directories |
+| `src/clipboard.rs` | `/copy` backends: OSC 52 (tmux/screen passthrough), then termux-clipboard-set/wl-copy/xclip/xsel/pbcopy |
 | `src/repl.rs`    | interactive REPL, slash commands, streaming UI, provider flows        |
 | `src/theme.rs`   | 17 built-in color themes; one palette drives TUI, markdown, syntax and banner gradient |
 | `src/effects.rs` | ambient particle effects in the banner band (petals/rain/lightning/…), xorshift PRNG, auto-pauses while streaming |
@@ -88,6 +89,10 @@ Precedence rules (do not break): **CLI flags > profile > env vars
   advertises the capability, its failure is not a connect failure, and
   discovery uses a short budget so a wedged server cannot delay startup.
   Reads follow the same consent rules as MCP tools.
+- Plugins are npm packages installed globally in `<config>/plugins` with
+  `--ignore-scripts`; they contribute files only (`skills/`, `commands/`),
+  manifest paths may not escape the package, and only direct dependencies are
+  registered.
 - LSP servers are configured per extension (`[lsp_servers.*].filetypes` maps
   extension → LSP `languageId`); never guess a `languageId` from the
   extension, it is server-specific. Two servers claiming one extension is a

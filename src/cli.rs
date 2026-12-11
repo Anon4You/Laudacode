@@ -92,6 +92,12 @@ pub enum Command {
         #[command(subcommand)]
         cmd: ProviderCmd,
     },
+
+    /// Install npm plugins that ship skills and slash commands
+    Plugin {
+        #[command(subcommand)]
+        cmd: PluginCmd,
+    },
 }
 
 #[derive(Subcommand, Debug)]
@@ -129,5 +135,21 @@ pub enum ProviderCmd {
     /// Edit an existing provider
     Edit { name: String },
     /// Delete a provider
+    Remove { name: String },
+}
+
+#[derive(Subcommand, Debug)]
+pub enum PluginCmd {
+    /// Install an npm package as a plugin (global, every project)
+    Install {
+        /// npm package: name, @scope/name, name@version, path or Git URL
+        spec: String,
+        /// Accepted for compatibility; plugins always install globally
+        #[arg(short = 'g', long = "global", hide = true)]
+        global: bool,
+    },
+    /// List installed plugins
+    List,
+    /// Remove an installed plugin
     Remove { name: String },
 }

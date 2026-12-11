@@ -29,6 +29,7 @@
 | `/checkpoints` | List checkpoints |
 | `/branch <n\|id>` | Fork from a checkpoint |
 | `/skills` | Searchable skill picker |
+| `/plugin` | Install, list, or remove npm plugins (global, adds skills and slash commands) |
 | `/diff` | Git diff of the working tree in a scrollable viewer: unified by default, `s` splits old/new (`u` returns) |
 | `/review` | AI review of the current git diff |
 | `/undo [N]` | Revert file changes from the last N turns |

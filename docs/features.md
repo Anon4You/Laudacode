@@ -42,6 +42,7 @@
 | Post-edit hooks | Formatters, linters, and tests run after mutations; the result is fed back to the model. |
 | Retries and proxies | Jittered backoff honoring `Retry-After`, plus HTTP/SOCKS5 proxies and custom CA bundles. |
 | Session persistence | Continue, resume by id or name, archive, search, rename, and delete sessions. |
+| Plugins | npm packages that add skills and slash commands; installed globally with `--ignore-scripts`, available in every project. |
 | Checkpoints | Snapshot a conversation and branch from any checkpoint. |
 | Observability | `/status`, `/usage`, `/doctor`, `/debug`, and `/mcp`/`/lsp` diagnostics in scrollable, copyable dialogs. |
 | Automation | `exec` mode, `--json`, `--quiet`, profiles, and documented exit codes. |

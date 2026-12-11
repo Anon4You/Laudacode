@@ -1225,6 +1225,10 @@ pub(crate) const SLASH_COMMANDS: &[(&str, &str)] = &[
         "/skills",
         "search & pick a skill (staged into the composer)",
     ),
+    (
+        "/plugin",
+        "npm plugins: install · list · remove (global)",
+    ),
 ];
 
 /// Indices into `SLASH_COMMANDS` whose name starts with `query`
@@ -2450,7 +2454,7 @@ impl Tui {
             return;
         };
         w.copy_note = Some(match crate::clipboard::copy(&w.body) {
-            Ok(backend) => format!("copied via {backend}"),
+            Ok(()) => "copied to clipboard".to_string(),
             Err(e) => format!("copy failed: {e:#}"),
         });
     }
@@ -3554,9 +3558,9 @@ impl Tui {
         )));
         lines.push(Line::from(String::new()));
         let yes_idx = lines.len();
-        lines.push(Line::from(key_hint("y", "Trust and continue")));
+        lines.push(Line::from(key_hint("y/Y", "Yes — trust this folder")));
         let no_idx = lines.len();
-        lines.push(Line::from(key_hint("n", "Back to Agent Command Center")));
+        lines.push(Line::from(key_hint("n/N", "No — exit")));
 
         let height = (lines.len() as u16 + 2)
             .min(area.height.saturating_sub(2))
@@ -5130,6 +5134,19 @@ pub fn leave_tui() {
         DisableBracketedPaste,
         LeaveAlternateScreen
     );
+}
+
+/// Repaint the current state once, without entering the event loop. Startup
+/// gates use this so a dismissed dialog leaves the screen before slower
+/// setup (file walk, MCP/LSP connect) starts.
+pub fn draw_once(tui: &mut Tui) -> anyhow::Result<()> {
+    let mut terminal =
+        ratatui::Terminal::new(ratatui::backend::CrosstermBackend::new(std::io::stdout()))
+            .map_err(|e| anyhow::anyhow!("terminal init failed: {e}"))?;
+    terminal
+        .draw(|f| tui.draw(f))
+        .map_err(|e| anyhow::anyhow!("draw failed: {e}"))?;
+    Ok(())
 }
 
 /// Run the TUI event loop until the user quits.

@@ -14,6 +14,7 @@ laudacode --base-url http://localhost:11434/v1 \
 laudacode -c                       # continue last session
 laudacode -y                       # shorthand for --mode full-auto
 laudacode provider add|list|use|edit|remove <name>
+laudacode plugin install|list|remove <name>
 laudacode session checkpoints <id>
 laudacode session branch <id> <checkpoint>
 ```

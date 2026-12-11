@@ -423,6 +423,12 @@ pub enum WorkerCmd {
     Lsp,
     ListSkills,
     Diff,
+    /// Install an npm plugin (global, every project).
+    PluginInstall(String),
+    /// List installed plugins in a scrollable dialog.
+    PluginList,
+    /// Remove an installed plugin.
+    PluginRemove(String),
     /// Run the reviewer specialist over uncommitted git changes.
     Review,
     /// Open the /resume picker with recent sessions.
@@ -1182,11 +1188,10 @@ Create an AGENTS.md file for THIS project in this directory. First explore: read
                 // Same searchable picker the /session list uses.
                 let items = crate::skills::picker_items(&app.cwd);
                 if items.is_empty() {
-                    let dirs = crate::skills::skill_dirs(&app.cwd);
                     let _ = ev_tx.send(WorkerEvent::Info(format!(
-                        "no skills found — create <name>/SKILL.md in:\n  {} (project)\n  {} (global)",
-                        dirs[1].display(),
-                        dirs[0].display()
+                        "no skills found — create <name>/SKILL.md in:\n  {} (project)\n  {} (global)\n  or install a plugin: /plugin install <npm package>",
+                        app.cwd.join(".laudacode/skills").display(),
+                        crate::config::Config::dir().join("skills").display()
                     )));
                 } else {
                     let _ = ev_tx.send(WorkerEvent::Pick {
@@ -1194,6 +1199,81 @@ Create an AGENTS.md file for THIS project in this directory. First explore: read
                         items: rows(items),
                     });
                 }
+            }
+            WorkerCmd::PluginInstall(spec) => {
+                let _ = ev_tx.send(WorkerEvent::Busy(true));
+                match crate::plugins::install(&spec) {
+                    Ok(p) => {
+                        let mut msg = format!(
+                            "installed {}@{} — {} skill(s), {} command(s)",
+                            p.name,
+                            p.version,
+                            p.count_skills(),
+                            p.count_commands()
+                        );
+                        if !p.contributes_anything() {
+                            msg.push_str(
+                                "\nthis package ships no skills/ or commands/ — it adds nothing",
+                            );
+                        }
+                        if p.count_skills() > 0 || p.count_commands() > 0 {
+                            msg.push_str(
+                                "\nrestart Laudacode to load them into the system prompt and slash commands",
+                            );
+                        }
+                        let _ = ev_tx.send(WorkerEvent::Info(msg));
+                    }
+                    Err(e) => {
+                        let _ =
+                            ev_tx.send(WorkerEvent::Error(format!("plugin install failed: {e:#}")));
+                    }
+                }
+                let _ = ev_tx.send(WorkerEvent::Busy(false));
+            }
+            WorkerCmd::PluginList => {
+                let list = crate::plugins::installed();
+                if list.is_empty() {
+                    let _ = ev_tx.send(WorkerEvent::Info(
+                        "no plugins installed — /plugin install <name | @scope/name>".into(),
+                    ));
+                } else {
+                    let body = list
+                        .iter()
+                        .map(|p| {
+                            format!(
+                                "  {:<28} {:<10} {} skill(s), {} command(s)",
+                                p.name,
+                                p.version,
+                                p.count_skills(),
+                                p.count_commands()
+                            )
+                        })
+                        .collect::<Vec<_>>()
+                        .join("\n");
+                    let _ = ev_tx.send(WorkerEvent::Dialog {
+                        title: "Plugins",
+                        subtitle: "Installed npm plugins — available in every project",
+                        body: format!(
+                            "{body}\n\n{}",
+                            crate::plugins::root().display()
+                        ),
+                    });
+                }
+            }
+            WorkerCmd::PluginRemove(name) => {
+                let _ = ev_tx.send(WorkerEvent::Busy(true));
+                match crate::plugins::remove(&name) {
+                    Ok(()) => {
+                        let _ = ev_tx.send(WorkerEvent::Info(format!(
+                            "removed {name} — restart Laudacode to drop it from the system prompt"
+                        )));
+                    }
+                    Err(e) => {
+                        let _ =
+                            ev_tx.send(WorkerEvent::Error(format!("plugin remove failed: {e:#}")));
+                    }
+                }
+                let _ = ev_tx.send(WorkerEvent::Busy(false));
             }
             WorkerCmd::Lsp => {
                 if let Some(e) = app.agent.lsp_error.clone() {
@@ -1528,19 +1608,45 @@ Create an AGENTS.md file for THIS project in this directory. First explore: read
             },
             WorkerCmd::Diff => {
                 let _ = ev_tx.send(WorkerEvent::Busy(true));
-                let out = rt.block_on(tools::run_shell(
-                    "git --no-pager diff --stat HEAD 2>&1 | tail -15; \
-                     echo; git --no-pager diff -U1 HEAD 2>&1 | head -c 60000",
+                // `run_shell` trims to the 8 KiB tool-output cap, which cut
+                // the viewer down to a fraction of a large patch. Ask for the
+                // raw stream (1 MiB), and include untracked files, which
+                // `git diff HEAD` never shows.
+                const DIFF_CAP: usize = 1 << 20;
+                let out = rt.block_on(tools::run_shell_capped(
+                    "git --no-pager diff -U1 HEAD 2>&1\n\
+                     git ls-files --others --exclude-standard 2>/dev/null | \
+                     while IFS= read -r f; do \
+                       git --no-pager diff --no-index -U1 -- /dev/null \"$f\" 2>/dev/null || true; \
+                     done",
                     &app.cwd,
+                    DIFF_CAP,
                 ));
                 match out {
-                    Ok(o) if o.contains("[exit: 0]") && o.lines().count() > 1 => {
-                        let body = o.split_once('\n').map(|(_, r)| r).unwrap_or(&o);
-                        let _ = ev_tx
-                            .send(WorkerEvent::Info(format!("git diff:\n{}", body.trim_end())));
+                    Ok(o) if o.starts_with("[exit: 0]") => {
+                        let stdout = o
+                            .split_once("--- stdout ---\n")
+                            .map(|(_, r)| r)
+                            .unwrap_or("");
+                        let body = stdout
+                            .split_once("\n--- stderr ---\n")
+                            .map(|(a, _)| a)
+                            .unwrap_or(stdout);
+                        if body.trim().is_empty() {
+                            let _ = ev_tx.send(WorkerEvent::Info("no uncommitted changes".into()));
+                        } else {
+                            let _ = ev_tx.send(WorkerEvent::Info(format!(
+                                "git diff:\n{}",
+                                body.trim_end()
+                            )));
+                        }
                     }
-                    Ok(_) => {
-                        let _ = ev_tx.send(WorkerEvent::Info("no uncommitted changes".into()));
+                    Ok(o) => {
+                        let detail = o
+                            .split_once("--- stderr ---\n")
+                            .map(|(_, r)| r.trim())
+                            .unwrap_or_else(|| o.trim());
+                        let _ = ev_tx.send(WorkerEvent::Error(detail.to_string()));
                     }
                     Err(e) => {
                         let _ = ev_tx.send(WorkerEvent::Error(format!("{e:#}")));
@@ -2169,10 +2275,10 @@ pub struct CustomCmd {
 /// `config_dir/laudacode/commands/`. Project entries override global ones.
 pub fn load_custom_commands(cwd: &std::path::Path) -> Vec<CustomCmd> {
     let mut out: Vec<CustomCmd> = Vec::new();
-    let mut dirs: Vec<PathBuf> = Vec::new();
-    if let Some(g) = dirs::config_dir() {
-        dirs.push(g.join("laudacode").join("commands"));
-    }
+    let mut dirs: Vec<PathBuf> = vec![crate::config::Config::dir().join("commands")];
+    // Plugin commands sit between the global and project shelves; the
+    // project directory stays last so it wins name collisions.
+    dirs.extend(crate::plugins::command_dirs());
     dirs.push(cwd.join(".laudacode").join("commands"));
     for dir in dirs {
         let Ok(rd) = std::fs::read_dir(&dir) else {
@@ -2349,6 +2455,10 @@ impl App {
                     path.display()
                 );
             }
+            // Clear the dialog before the slower bootstrap (file walk,
+            // MCP/LSP connect): otherwise "yes" leaves it on screen until
+            // the worker is ready.
+            tuiapp::draw_once(&mut tui)?;
             match crate::trust::grant(&mut self.config, &path) {
                 Ok(()) => tui.push(Entry::Info(format!(
                     "folder trusted — {}",
@@ -3206,7 +3316,7 @@ impl App {
         // rather than silently granting the agent access.
         if crate::trust::needs_prompt(&self.config, &self.cwd) {
             bail!(
-                "folder access not granted for {} — run `laudacode` there once and choose \"Trust and continue\"",
+                "folder access not granted for {} — run `laudacode` there once and choose \"Yes — trust this folder\"",
                 self.cwd.display()
             );
         }
@@ -3646,6 +3756,45 @@ fn handle_slash(tui: &mut Tui, cmd: &Sender<WorkerCmd>, line: &str) -> bool {
                 ));
             }
         }
+        "plugin" | "plugins" => {
+            // Installs always land in the global store; -g is accepted and
+            // ignored so an npm-style habit does not turn into an error.
+            let words: Vec<&str> = arg
+                .iter()
+                .copied()
+                .filter(|a| *a != "-g" && *a != "--global")
+                .collect();
+            match words.first().copied() {
+                Some("install" | "add" | "i") => match words.get(1) {
+                    Some(spec) => {
+                        tui.set_status(format!("installing {spec} with npm"));
+                        let _ = cmd.send(WorkerCmd::PluginInstall((*spec).to_string()));
+                    }
+                    None => tui.push(Entry::Error(
+                        "usage: /plugin install <name | @scope/name>".into(),
+                    )),
+                },
+                Some("list" | "ls") => {
+                    let _ = cmd.send(WorkerCmd::PluginList);
+                }
+                Some("remove" | "rm" | "uninstall") => match words.get(1) {
+                    Some(name) => {
+                        tui.set_status(format!("removing {name}"));
+                        let _ = cmd.send(WorkerCmd::PluginRemove((*name).to_string()));
+                    }
+                    None => tui.push(Entry::Error(
+                        "usage: /plugin remove <name | @scope/name>".into(),
+                    )),
+                },
+                Some(other) => tui.push(Entry::Error(format!(
+                    "unknown /plugin subcommand '{other}' — use install · list · remove"
+                ))),
+                None => tui.push(Entry::Info(
+                    "plugin: /plugin install <npm package> (global) · /plugin list · /plugin remove <name>"
+                        .into(),
+                )),
+            }
+        }
         "compact" => {
             tui.set_status("compacting");
             let _ = cmd.send(WorkerCmd::Compact);
@@ -3853,9 +4002,7 @@ fn handle_slash(tui: &mut Tui, cmd: &Sender<WorkerCmd>, line: &str) -> bool {
             match text {
                 None => tui.push(Entry::Error("nothing to copy yet".into())),
                 Some(t) => match crate::clipboard::copy(&t) {
-                    Ok(backend) => {
-                        tui.set_status(format!("copied {} chars via {backend}", t.chars().count()))
-                    }
+                    Ok(()) => tui.set_status("copied to clipboard"),
                     Err(e) => tui.push(Entry::Error(format!("/copy failed: {e:#}"))),
                 },
             }
@@ -5660,6 +5807,48 @@ mod tests {
         assert!(rows.iter().any(|r| r.label == "/skills"), "help must list /skills");
         assert!(rows.iter().any(|r| r.label == "/update"), "help must list /update");
         assert!(rows.iter().any(|r| r.label == "/debug"), "help must list /debug");
+    }
+
+    #[test]
+    fn plugin_command_dispatches_install_list_and_remove() {
+        let mut tui = Tui::new();
+        let (tx, rx) = std::sync::mpsc::channel();
+        assert!(handle_slash(&mut tui, &tx, "/plugin"));
+        assert!(rx.try_recv().is_err());
+        assert!(
+            matches!(tui.entries.last(), Some(Entry::Info(s)) if s.contains("/plugin install"))
+        );
+
+        // Every plugin installs globally; -g stays accepted for npm habits.
+        assert!(handle_slash(&mut tui, &tx, "/plugin install @user/name -g"));
+        assert!(matches!(
+            rx.try_recv().unwrap(),
+            WorkerCmd::PluginInstall(s) if s == "@user/name"
+        ));
+        assert!(handle_slash(&mut tui, &tx, "/plugin list"));
+        assert!(matches!(rx.try_recv().unwrap(), WorkerCmd::PluginList));
+        assert!(handle_slash(&mut tui, &tx, "/plugin remove @user/name"));
+        assert!(matches!(
+            rx.try_recv().unwrap(),
+            WorkerCmd::PluginRemove(s) if s == "@user/name"
+        ));
+
+        assert!(handle_slash(&mut tui, &tx, "/plugin install"));
+        assert!(rx.try_recv().is_err());
+        assert!(
+            matches!(tui.entries.last(), Some(Entry::Error(s)) if s.contains("usage: /plugin install"))
+        );
+        assert!(handle_slash(&mut tui, &tx, "/plugin nosuch"));
+        assert!(rx.try_recv().is_err());
+        assert!(
+            matches!(tui.entries.last(), Some(Entry::Error(s)) if s.contains("unknown /plugin"))
+        );
+        assert!(
+            handle_slash(&mut tui, &tx, "/help"),
+            "help must still answer after plugin commands"
+        );
+        let (_, rows) = tui.picker_view().expect("help opens a picker");
+        assert!(rows.iter().any(|r| r.label == "/plugin"));
     }
 
     #[test]
