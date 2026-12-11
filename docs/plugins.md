@@ -41,6 +41,11 @@ and `.opencode/command/<name>.md` are also discovered when the plain
 `skills/` or `commands/` directories are absent. That is the layout
 `@dietrichgebert/ponytail` uses.
 
+Laudacode never reads OpenCode's own config or cache (`~/.config/opencode`,
+`~/.cache/opencode`, `opencode.jsonc`). The `.opencode/` path above is read
+only *inside the installed plugin package*, and any manifest path that
+escapes the package (including through a symlink) is rejected.
+
 `package.json` can point elsewhere inside the package:
 
 ```json

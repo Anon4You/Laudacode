@@ -92,7 +92,9 @@ Precedence rules (do not break): **CLI flags > profile > env vars
 - Plugins are npm packages installed globally in `<config>/plugins` with
   `--ignore-scripts`; they contribute files only (`skills/`, `commands/`, or
   the `.opencode/` layout), manifest paths may not escape the package, and
-  only direct dependencies are registered.
+  only direct dependencies are registered. Never read OpenCode's config or
+  cache (`~/.config/opencode`, `~/.cache/opencode`); `.opencode/` is only a
+  folder name inside the installed package.
 - LSP servers are configured per extension (`[lsp_servers.*].filetypes` maps
   extension → LSP `languageId`); never guess a `languageId` from the
   extension, it is server-specific. Two servers claiming one extension is a
