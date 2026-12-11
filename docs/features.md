@@ -1,0 +1,67 @@
+# Features
+
+## Agent capabilities
+
+| Feature | Description |
+|---|---|
+| Agentic tool loop | Plans and executes multi-step tasks with model-selected tools. |
+| File operations | `list_dir`, `read_file`, `write_file`, `edit_file`, `apply_patch`. |
+| Search | `grep`, `glob`, regex mode, ignore rules, and context lines. |
+| Shell and processes | `run_command` plus managed dev servers, watchers, and REPLs. |
+| Web access | `fetch_url` and DuckDuckGo-backed `web_search`. |
+| Local Git | Fixed allowlist for status, log, diff, show, blame, add, commit, branch, checkout, and stash. Push/fetch/reset go through the visible shell gate. |
+| Parallel reads | Independent read-only tool calls in one turn run concurrently; results remain in call order. |
+| Sub-agents | `delegate` fans work out to `planner`, `researcher`, `coder`, `reviewer`, and `tester` with isolated contexts and reduced toolsets. |
+| Skills | Markdown playbooks from user or workspace skill directories, loaded through a searchable picker. |
+| Custom commands | Markdown commands in `.laudacode/commands/` with `$ARGUMENTS` and `$1`–`$9` expansion. |
+| Project instructions | `AGENTS.md` is loaded automatically; `/init` generates one. |
+| Image input | Attach screenshots and photos for vision-capable models. |
+
+## Safety and control
+
+| Feature | Description |
+|---|---|
+| Approval modes | `suggest` (PLAN), `auto-edit` (BUILD), and `full-auto` with dangerous-command confirmation. |
+| Per-tool permissions | Glob rules for shell, edits, reads, web fetches, and MCP tools. Last match wins. |
+| Folder trust | Home, system, and non-project folders ask once before the session starts; the answer is saved. |
+| Workspace containment | Symlink-aware path checks and atomic writes that refuse to escape the workspace. |
+| Secret-file blocking | `.env*` and similar secret-bearing paths are denied to tools unless explicitly allowed. |
+| Transactional patches | Multi-file patches stage every hunk before writing and roll back on failure. |
+| Multi-turn undo | `/undo N` reverts file changes from the last N agent turns. |
+| Budget guardrails | Token and cost ceilings, per-model pricing, and delegated-spend accounting. |
+| Output isolation | MCP and LSP children receive an allowlisted environment, not API keys or cloud credentials. |
+| Structured logs | Optional JSONL trail for tool calls, usage, hooks, and budget blocks; prompts and file contents are excluded. |
+| Prompt defaults | No answer means deny. Enter and EOF both reject an approval prompt. |
+
+## Integrations and operations
+
+| Feature | Description |
+|---|---|
+| MCP servers | Any stdio MCP server; tools exposed as `mcp__<server>__<tool>`, resources listed and read on demand, with paged listings, timeouts, and collision rejection. |
+| Language servers | Any stdio LSP server, with per-extension `languageId` mapping, diagnostics, definitions, references, symbols, and hover. |
+| Post-edit hooks | Formatters, linters, and tests run after mutations; the result is fed back to the model. |
+| Retries and proxies | Jittered backoff honoring `Retry-After`, plus HTTP/SOCKS5 proxies and custom CA bundles. |
+| Session persistence | Continue, resume by id or name, archive, search, rename, and delete sessions. |
+| Checkpoints | Snapshot a conversation and branch from any checkpoint. |
+| Observability | `/status`, `/usage`, `/doctor`, `/debug`, and `/mcp`/`/lsp` diagnostics in scrollable, copyable dialogs. |
+| Automation | `exec` mode, `--json`, `--quiet`, profiles, and documented exit codes. |
+
+## Terminal experience
+
+| Feature | Description |
+|---|---|
+| Streaming UI | Token streaming, reasoning-model output, live tool status, and elapsed time. |
+| Syntax highlighting | Code blocks and diffs for Rust, Python, JavaScript/TypeScript, Go, C/C++, Java, shell, TOML, YAML, and JSON. |
+| Themes | 17 built-in color themes, applied consistently across the UI. |
+| Adaptive layout | Banner art collapses to a one-line header on small screens. |
+| Sidebar control | `/sidebar show`, `hide`, or `auto`; `show` forces the dashboard even on narrow terminals. |
+| Touch support | Swipe to scroll, tap picker rows, and tap the composer to place the caret. |
+| Prompt history | Persistent `↑`/`↓` recall with draft restoration. |
+| Ambient effects | Optional banner-only effects, automatically paused while streaming. |
+
+## Related documentation
+
+- [Configuration](configuration.md) — providers, profiles, limits, hooks
+- [Security](security.md) — approvals, permissions, folder trust
+- [MCP](mcp.md) and [LSP](lsp.md) — external tool and language servers
+- [Interactive reference](interactive.md) — commands and keybindings

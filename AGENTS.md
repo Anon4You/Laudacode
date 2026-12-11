@@ -10,6 +10,9 @@ commands and fetch web pages inside the working directory.
 Primary target platform is **Termux/Android** — keep dependencies minimal,
 avoid OpenSSL (use rustls), avoid glibc-only code.
 
+User documentation lives in `docs/` (one file per topic); keep `README.md` as a
+short landing page and update the matching doc for user-facing changes.
+
 ## Build & test
 
 ```sh
@@ -23,7 +26,7 @@ Run `cargo test` for the automated suite. Network-dependent tests are ignored by
 ```sh
 export OPENAI_BASE_URL="https://openrouter.ai/api/v1"
 export OPENAI_API_KEY="<key>"
-export OPENAI_MODEL="stealth/ox-alpha"
+export OPENAI_MODEL="openai/gpt-4o-mini"
 laudacode exec "list the files in this directory"
 ```
 
@@ -35,6 +38,7 @@ laudacode exec "list the files in this directory"
 | `src/cli.rs`     | clap definitions (`--profile`, `-i/--image`, `--json`, `--quiet`)   |
 | `src/config.rs`  | config load/save (TOML or JSON), env precedence, profiles, provider resolution |
 | `src/permissions.rs` | allow/ask/deny rule engine (wildcards per tool) gating tool execution |
+| `src/trust.rs`    | startup folder-trust gate; home/system/non-project prompts, saved in `trusted_folders` |
 | `src/provider`   | *(managed through `config.rs` + `repl.rs` helpers)*                   |
 | `src/api.rs`     | OpenAI-compatible chat client, SSE streaming, tool-call accumulation, vision multipart messages |
 | `src/agent.rs`   | agent loop (LLM ↔ tools), approval modes, system prompt, /compact     |
@@ -46,6 +50,7 @@ laudacode exec "list the files in this directory"
 | `src/agents.rs`  | specialist sub-agent registry (`delegate` tool) + concurrent sub-agent runner |
 | `src/patch.rs`   | V4A patch parser/applier (`*** Begin Patch` format)                   |
 | `src/session.rs` | conversation persistence (~/.local/share/laudacode/sessions), resume by unique id |
+| `src/clipboard.rs` | `/copy` backends: Termux:API, wl-copy/xclip/xsel/pbcopy, then OSC 52 |
 | `src/repl.rs`    | interactive REPL, slash commands, streaming UI, provider flows        |
 | `src/theme.rs`   | 17 built-in color themes; one palette drives TUI, markdown, syntax and banner gradient |
 | `src/effects.rs` | ambient particle effects in the banner band (petals/rain/lightning/…), xorshift PRNG, auto-pauses while streaming |
@@ -75,6 +80,14 @@ Precedence rules (do not break): **CLI flags > profile > env vars
   connect is reported via `/mcp` and skipped, and the toolset for every other
   tool is unaffected. Connect servers on the *agent's* runtime — the stderr
   drain is a spawned task and a throwaway runtime cancels it.
+- Folder trust is a startup gate: home, system/config, and non-project folders
+  prompt once, `trusted_folders` stores canonical paths, and one-shot runs
+  refuse untrusted folders (there is no TTY to ask). Keep the check before MCP,
+  LSP, file discovery, or any model request.
+- MCP resources are optional: `resources/list` is only called when the server
+  advertises the capability, its failure is not a connect failure, and
+  discovery uses a short budget so a wedged server cannot delay startup.
+  Reads follow the same consent rules as MCP tools.
 - LSP servers are configured per extension (`[lsp_servers.*].filetypes` maps
   extension → LSP `languageId`); never guess a `languageId` from the
   extension, it is server-specific. Two servers claiming one extension is a

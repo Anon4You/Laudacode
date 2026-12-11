@@ -327,7 +327,7 @@ mod tests {
     #[test]
     fn newer_detection_ignores_v_prefix_and_suffixes() {
         assert!(is_newer("v0.11.0", "0.10.1"));
-        assert!(is_newer("0.11.0", "0.11.0") == false);
+        assert!(!is_newer("0.11.0", "0.11.0"));
         assert!(!is_newer("v0.10.1", "0.11.0"));
         assert!(is_newer("v0.10.2", "0.10.1"));
         assert!(!is_newer("v0.10.1", "0.10.10"));

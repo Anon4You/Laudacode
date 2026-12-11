@@ -218,8 +218,8 @@ mod tests {
     #[test]
     fn unknown_model_falls_back_without_panicking() {
         assert_eq!(rate_for("", NONE), FALLBACK);
-        assert_eq!(rate_for("stealth/ox-alpha", NONE), FALLBACK);
-        assert_eq!(estimate_cost("stealth/ox-alpha", NONE, 0, 0).abs(), 0.0);
+        assert_eq!(rate_for("acme/llama-future", NONE), FALLBACK);
+        assert_eq!(estimate_cost("acme/llama-future", NONE, 0, 0).abs(), 0.0);
     }
 
     #[test]

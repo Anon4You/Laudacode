@@ -29,7 +29,7 @@ for line in sys.stdin:
     if method == "initialize":
         send({"jsonrpc":"2.0","id":mid,"result":{
             "protocolVersion":"2024-11-05",
-            "capabilities":{"tools":{}},
+            "capabilities":{"tools":{},"resources":{}},
             "serverInfo":{"name":NAME,"version":"0"}}})
         # emit a banner + a notification + a server->client request, all of
         # which a correct client must tolerate.
@@ -55,5 +55,20 @@ for line in sys.stdin:
             send({"jsonrpc":"2.0","id":mid,"result":{"content":[
                 {"type":"text","text":"ECHO:"+str(args.get("text"))},
                 {"type":"text","text":"second block"}]}})
+    elif method == "resources/list":
+        if msg.get("params",{}).get("cursor") == "r2":
+            send({"jsonrpc":"2.0","id":mid,"result":{"resources":[
+                {"uri":"mem://two","name":"two","mimeType":"text/plain"}]}})
+        else:
+            send({"jsonrpc":"2.0","id":mid,"result":{"resources":[
+                {"uri":"mem://notes","name":"notes","description":"test notes","mimeType":"text/plain"}],
+                "nextCursor":"r2"}})
+    elif method == "resources/read":
+        uri = msg.get("params",{}).get("uri")
+        if uri == "mem://notes":
+            send({"jsonrpc":"2.0","id":mid,"result":{"contents":[
+                {"uri":uri,"mimeType":"text/plain","text":"note body"}]}})
+        else:
+            send({"jsonrpc":"2.0","id":mid,"error":{"code":-32002,"message":"no such resource"}})
     elif mid is not None and method is None:
         log("CLIENT REPLY " + json.dumps(msg)[:200])

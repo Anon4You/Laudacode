@@ -604,6 +604,9 @@ Working rules:
                 defs.push(td);
             }
         }
+        // Resource reads are read-only by protocol, so they survive Plan mode;
+        // third-party consent still applies before a read touches the server.
+        defs.extend(self.mcp.resource_defs());
         defs
     }
 
@@ -967,6 +970,17 @@ Working rules:
             if tc.tool_name().starts_with(crate::mcp::PREFIX) {
                 let out = self
                     .execute_mcp(tc.tool_name(), &tc.function.arguments, ui, cancel)
+                    .await;
+                slots.push(Slot::Done(out));
+                continue;
+            }
+            // MCP resource reads use their own wire method, so they are not
+            // qualified `mcp__` tools. Consent is handled inside.
+            if tc.tool_name() == crate::mcp::LIST_RESOURCES
+                || tc.tool_name() == crate::mcp::READ_RESOURCE
+            {
+                let out = self
+                    .execute_mcp_resource(tc.tool_name(), &tc.function.arguments, ui, cancel)
                     .await;
                 slots.push(Slot::Done(out));
                 continue;
@@ -1372,6 +1386,107 @@ Working rules:
                     preview: msg.chars().take(600).collect(),
                 });
                 format!("MCP tool '{name}' failed: {msg}")
+            }
+        }
+    }
+
+    /// Built-in MCP resource tools. Listing is served from the catalog cached
+    /// at connect time (no server call, no consent needed); reading is a
+    /// third-party request and follows the same consent rules as MCP tools.
+    async fn execute_mcp_resource(
+        &mut self,
+        name: &str,
+        arguments: &str,
+        ui: &mut dyn UiSink,
+        cancel: Option<&std::sync::atomic::AtomicBool>,
+    ) -> String {
+        let args: serde_json::Value =
+            serde_json::from_str(arguments).unwrap_or_else(|_| serde_json::json!({}));
+        let server = args
+            .get("server")
+            .and_then(|s| s.as_str())
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
+        let uri = args.get("uri").and_then(|u| u.as_str()).unwrap_or("");
+
+        if self
+            .permissions
+            .resolve("mcp", name)
+            .is_some_and(|r| r == crate::permissions::Rule::Deny)
+        {
+            return format!("Blocked by permission rule: mcp '{name}' is denied in config.");
+        }
+
+        let reading = name == crate::mcp::READ_RESOURCE;
+        if reading && uri.is_empty() {
+            return "Error: mcp_read_resource needs a `uri` from mcp_list_resources.".to_string();
+        }
+        let summary = if reading {
+            format!("read MCP resource {uri}")
+        } else {
+            match server {
+                Some(s) => format!("list MCP resources on {s}"),
+                None => "list MCP resources".to_string(),
+            }
+        };
+
+        if reading {
+            // Same policy as tools/call: third-party code, consent outside
+            // FULL AUTO unless an explicit allow rule says otherwise.
+            let needs_ask = match self.permissions.resolve("mcp", name) {
+                Some(crate::permissions::Rule::Ask) => true,
+                Some(crate::permissions::Rule::Allow) => false,
+                _ => self.mode != ApprovalMode::FullAuto,
+            };
+            if needs_ask && !ui.approve_mcp(name, &summary) {
+                return "User DECLINED this MCP resource read. Ask what to do \
+                        differently or proceed another way."
+                    .to_string();
+            }
+        }
+
+        ui.on_event(AgentEvent::ToolStart {
+            name: name.to_string(),
+            summary: summary.clone(),
+        });
+        self.logger.event(
+            "tool_start",
+            serde_json::json!({ "tool": name, "summary": summary }),
+        );
+
+        let result = if reading {
+            self.mcp.read_resource_text(server, uri, cancel).await
+        } else {
+            self.mcp.list_resources_text(server)
+        };
+
+        match result {
+            Ok(out) => {
+                let preview: String = out
+                    .lines()
+                    .filter(|l| !l.trim().is_empty())
+                    .take(6)
+                    .map(|l| l.trim_start())
+                    .collect::<Vec<_>>()
+                    .join(" ⏎ ");
+                let preview = preview.chars().take(1200).collect::<String>();
+                self.logger.tool(name, true);
+                ui.on_event(AgentEvent::ToolDone {
+                    name: name.to_string(),
+                    ok: true,
+                    preview,
+                });
+                out
+            }
+            Err(e) => {
+                let msg = format!("{e:#}");
+                self.logger.tool(name, false);
+                ui.on_event(AgentEvent::ToolDone {
+                    name: name.to_string(),
+                    ok: false,
+                    preview: msg.chars().take(600).collect(),
+                });
+                format!("MCP resource call '{name}' failed: {msg}")
             }
         }
     }
@@ -2437,6 +2552,42 @@ mod tests {
             cfg,
             128_000,
         )
+    }
+
+    #[test]
+    fn mcp_resource_tools_are_offered_when_a_server_has_resources() {
+        let cfg = crate::config::Config::default();
+        let mut a = test_agent(&cfg);
+        let offered = |a: &Agent| {
+            a.toolset_for_mode()
+                .iter()
+                .any(|d| d.function.name == crate::mcp::LIST_RESOURCES)
+        };
+        assert!(!offered(&a), "no resources, no resource tools");
+
+        a.mcp
+            .register("files".into(), Default::default(), Vec::new());
+        a.mcp.servers[0].resources.push(crate::mcp::McpResource {
+            uri: "mem://notes".into(),
+            name: "notes".into(),
+            description: String::new(),
+            mime_type: "text/plain".into(),
+        });
+        for mode in [
+            ApprovalMode::FullAuto,
+            ApprovalMode::AutoEdit,
+            // Resource reads are read-only, so PLAN gets them too.
+            ApprovalMode::Suggest,
+        ] {
+            a.mode = mode;
+            let names: Vec<String> = a
+                .toolset_for_mode()
+                .iter()
+                .map(|d| d.function.name.to_string())
+                .collect();
+            assert!(names.contains(&crate::mcp::LIST_RESOURCES.to_string()), "{mode:?}");
+            assert!(names.contains(&crate::mcp::READ_RESOURCE.to_string()), "{mode:?}");
+        }
     }
 
     #[test]

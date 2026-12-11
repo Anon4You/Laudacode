@@ -536,7 +536,7 @@ fn uuid_short() -> String {
 
 /// `YYYY-MM-DD` for a unix timestamp (days-from-civil, proleptic Gregorian).
 /// Kept local so session listings stay self-contained.
-fn fmt_day(unix: u64) -> String {
+pub(crate) fn fmt_day(unix: u64) -> String {
     let days = (unix / 86_400) as i64;
     let z = days + 719_468;
     let era = z / 146_097;

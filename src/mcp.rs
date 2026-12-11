@@ -8,12 +8,13 @@
 //! Scope, deliberately small:
 //!   * `initialize` / `notifications/initialized` handshake
 //!   * `tools/list` (following `nextCursor`) and `tools/call`
+//!   * `resources/list` (following `nextCursor`) and `resources/read`
 //!   * server-initiated requests are answered `-32601` so a server that wants
 //!     sampling or roots does not block forever waiting on us
 //!
-//! No HTTP/SSE transport, no resources, no prompts, no elicitation. Servers are
-//! configured in `[[mcp_servers]]`, connected once at startup, and reconnected
-//! lazily if they die.
+//! No HTTP/SSE transport, no prompts, no elicitation. Servers are configured
+//! in `[[mcp_servers]]`, connected once at startup, and reconnected lazily if
+//! they die.
 
 use anyhow::{bail, Context, Result};
 use serde::Deserialize;
@@ -112,6 +113,20 @@ pub struct McpTool {
 /// Marks a tool call as coming from an MCP server.
 pub const PREFIX: &str = "mcp__";
 
+/// Built-in tools for MCP resources. Deliberately not qualified per server:
+/// one pair of schemas can address every connected server.
+pub const LIST_RESOURCES: &str = "mcp_list_resources";
+pub const READ_RESOURCE: &str = "mcp_read_resource";
+
+/// One resource advertised by a server (`resources/list`).
+#[derive(Debug, Clone)]
+pub struct McpResource {
+    pub uri: String,
+    pub name: String,
+    pub description: String,
+    pub mime_type: String,
+}
+
 /// OpenAI function names accept `[A-Za-z0-9_-]` only, and MCP tool names are
 /// free-form (`fs.read`, `github/create_issue`, `a b`). Fold anything else to
 /// `_` so an exotic server name cannot produce a schema the provider rejects.
@@ -168,6 +183,25 @@ struct ToolsListResult {
     next_cursor: Option<String>,
 }
 
+#[derive(Debug, Deserialize)]
+struct ResourceDefWire {
+    uri: String,
+    #[serde(default)]
+    name: String,
+    #[serde(default)]
+    description: String,
+    #[serde(default, rename = "mimeType")]
+    mime_type: String,
+}
+
+#[derive(Debug, Deserialize)]
+struct ResourcesListResult {
+    #[serde(default)]
+    resources: Vec<ResourceDefWire>,
+    #[serde(default, rename = "nextCursor")]
+    next_cursor: Option<String>,
+}
+
 /// Live child process plus the pipes needed to talk to it.
 struct Child {
     proc: tokio::process::Child,
@@ -189,6 +223,9 @@ pub struct Server {
     pub name: String,
     pub spec: ServerSpec,
     pub tools: Vec<McpTool>,
+    /// Resources the server advertised. Empty when it has none or does not
+    /// implement `resources/list`; that is not an error.
+    pub resources: Vec<McpResource>,
     /// Why the last connect attempt failed, if it did.
     pub last_error: Option<String>,
     child: Option<Child>,
@@ -202,6 +239,7 @@ impl Server {
             name,
             spec,
             tools: Vec::new(),
+            resources: Vec::new(),
             last_error: None,
             child: None,
         }
@@ -226,6 +264,7 @@ impl Server {
             let _ = proc.start_kill();
         }
         self.tools.clear();
+        self.resources.clear();
     }
 
     #[cfg(test)]
@@ -265,6 +304,7 @@ impl Mcp {
                 name,
                 spec,
                 tools: Vec::new(),
+                resources: Vec::new(),
                 last_error: None,
                 child: None,
             })
@@ -338,6 +378,135 @@ impl Mcp {
             }
         }
         out
+    }
+
+    /// Tool schemas for MCP resources. Empty until a connected server
+    /// advertises at least one: the pair is useless without a resource to read.
+    pub fn resource_defs(&self) -> Vec<crate::api::ToolDef> {
+        if !self.servers.iter().any(|s| !s.resources.is_empty()) {
+            return Vec::new();
+        }
+        vec![
+            crate::api::ToolDef {
+                r#type: "function",
+                function: crate::api::FunctionDef {
+                    name: LIST_RESOURCES.into(),
+                    description: "List resources (docs, files, records) exposed by connected MCP \
+                                  servers. Read one with mcp_read_resource."
+                        .into(),
+                    parameters: serde_json::json!({
+                        "type": "object",
+                        "properties": {
+                            "server": {"type": "string", "description": "Only list this server (optional)"}
+                        }
+                    }),
+                },
+            },
+            crate::api::ToolDef {
+                r#type: "function",
+                function: crate::api::FunctionDef {
+                    name: READ_RESOURCE.into(),
+                    description: "Read one MCP resource by URI (see mcp_list_resources). Returns \
+                                  the resource's text content."
+                        .into(),
+                    parameters: serde_json::json!({
+                        "type": "object",
+                        "properties": {
+                            "uri": {"type": "string", "description": "Resource URI from mcp_list_resources"},
+                            "server": {"type": "string", "description": "Server name, when the URI is ambiguous (optional)"}
+                        },
+                        "required": ["uri"]
+                    }),
+                },
+            },
+        ]
+    }
+
+    /// Cached resource list as text. No server round-trip: the catalog was
+    /// fetched at connect time.
+    pub fn list_resources_text(&self, server: Option<&str>) -> anyhow::Result<String> {
+        let mut out = String::new();
+        for s in &self.servers {
+            if let Some(filter) = server {
+                if s.name != filter && sanitize(&s.name) != filter {
+                    continue;
+                }
+            }
+            for r in &s.resources {
+                let name = if r.name.is_empty() { &r.uri } else { &r.name };
+                out.push_str(&format!("{}  {}  {}", s.name, r.uri, name));
+                if !r.mime_type.is_empty() {
+                    out.push_str(&format!("  [{}]", r.mime_type));
+                }
+                if !r.description.is_empty() {
+                    out.push_str(&format!(" — {}", r.description));
+                }
+                out.push('\n');
+            }
+        }
+        if out.is_empty() {
+            anyhow::bail!(
+                "no MCP resources{} — servers without resources/list support expose none",
+                server.map(|s| format!(" on '{s}'")).unwrap_or_default()
+            );
+        }
+        Ok(crate::tools::truncate(out.trim_end()))
+    }
+
+    /// Pick the server that owns `uri`: the named one, or the only connected
+    /// server that advertised it.
+    fn resource_server(&self, server: Option<&str>, uri: &str) -> Option<usize> {
+        match server {
+            Some(name) => self
+                .servers
+                .iter()
+                .position(|s| s.name == name || sanitize(&s.name) == name),
+            None => {
+                let hits: Vec<usize> = self
+                    .servers
+                    .iter()
+                    .enumerate()
+                    .filter(|(_, s)| s.resources.iter().any(|r| r.uri == uri))
+                    .map(|(i, _)| i)
+                    .collect();
+                (hits.len() == 1).then(|| hits[0])
+            }
+        }
+    }
+
+    /// `resources/read`, flattened to text.
+    pub async fn read_resource_text(
+        &mut self,
+        server: Option<&str>,
+        uri: &str,
+        cancel: Option<&std::sync::atomic::AtomicBool>,
+    ) -> anyhow::Result<String> {
+        let idx = self.resource_server(server, uri).ok_or_else(|| {
+            anyhow::anyhow!(
+                "no MCP resource '{uri}'{} — call mcp_list_resources first",
+                server
+                    .map(|s| format!(" on server '{s}'"))
+                    .unwrap_or_default()
+            )
+        })?;
+        let name = self.servers[idx].name.clone();
+        if !self.servers[idx].is_running() {
+            self.connect_with_cancel(idx, cancel).await.ok();
+        }
+        if !self.servers[idx].is_running() {
+            anyhow::bail!("MCP server '{name}' is not running");
+        }
+        let reply = self
+            .request(
+                idx,
+                "resources/read",
+                serde_json::json!({ "uri": uri }),
+                self.timeout(idx),
+                cancel,
+            )
+            .await
+            .with_context(|| format!("resources/read '{uri}' on MCP server '{name}'"))?;
+        Ok(flatten_resource_contents(&reply))
     }
 
     /// Connect every enabled server, recording failures instead of aborting.
@@ -462,19 +631,26 @@ impl Mcp {
                 "clientInfo": { "name": "laudacode", "version": env!("CARGO_PKG_VERSION") }
             }
         });
-        self.request(
-            idx,
-            "initialize",
-            init,
-            Duration::from_secs(if budget == 0 {
-                INIT_TIMEOUT_SECS
-            } else {
-                budget
-            }),
-            cancel,
-        )
-        .await
-        .with_context(|| format!("initializing MCP server '{name}'"))?;
+        let init_reply = self
+            .request(
+                idx,
+                "initialize",
+                init,
+                Duration::from_secs(if budget == 0 {
+                    INIT_TIMEOUT_SECS
+                } else {
+                    budget
+                }),
+                cancel,
+            )
+            .await
+            .with_context(|| format!("initializing MCP server '{name}'"))?;
+        // Only advertised capabilities are exercised: poking an unknown method
+        // at a fragile server can kill it, and optional features must degrade.
+        let resources = init_reply
+            .get("capabilities")
+            .and_then(|c| c.get("resources"))
+            .is_some();
 
         // A notification: no id, no reply expected.
         self.notify(
@@ -484,6 +660,10 @@ impl Mcp {
         .await?;
 
         self.list_tools(idx, cancel).await?;
+        // Optional: an advertised capability that fails must not fail connect.
+        if resources {
+            let _ = self.list_resources(idx, cancel).await;
+        }
         Ok(())
     }
 
@@ -539,6 +719,47 @@ impl Mcp {
             }
         }
         self.servers[idx].tools = tools;
+        Ok(())
+    }
+
+    /// `resources/list`, following `nextCursor`. Optional capability: callers
+    /// treat an error as "no resources". Kept on a short budget so a server
+    /// that ignores unknown methods cannot delay startup for the full tool
+    /// timeout.
+    async fn list_resources(
+        &mut self,
+        idx: usize,
+        cancel: Option<&std::sync::atomic::AtomicBool>,
+    ) -> Result<()> {
+        const DISCOVERY: Duration = Duration::from_secs(5);
+        let name = self.servers[idx].name.clone();
+        let mut resources: Vec<McpResource> = Vec::new();
+        let mut cursor: Option<String> = None;
+        // Bounded like tools/list: a server that always hands back a cursor
+        // must not spin us.
+        for _ in 0..16 {
+            let params = match &cursor {
+                Some(c) => serde_json::json!({ "cursor": c }),
+                None => serde_json::json!({}),
+            };
+            let reply = self
+                .request(idx, "resources/list", params, DISCOVERY, cancel)
+                .await
+                .with_context(|| format!("resources/list on MCP server '{name}'"))?;
+            let parsed: ResourcesListResult = serde_json::from_value(reply)
+                .with_context(|| format!("malformed resources/list from '{name}'"))?;
+            resources.extend(parsed.resources.into_iter().map(|r| McpResource {
+                uri: r.uri,
+                name: r.name,
+                description: r.description,
+                mime_type: r.mime_type,
+            }));
+            match parsed.next_cursor {
+                Some(c) if !c.is_empty() => cursor = Some(c),
+                _ => break,
+            }
+        }
+        self.servers[idx].resources = resources;
         Ok(())
     }
 
@@ -832,6 +1053,39 @@ async fn read_line_capped(
     }
 }
 
+/// `resources/read` returns a `contents` array; the model only wants text.
+/// Binary resources are named but not inlined — the agent has no use for a
+/// wall of base64, and `view_image` cannot consume it either.
+fn flatten_resource_contents(result: &serde_json::Value) -> String {
+    let mut out: Vec<String> = Vec::new();
+    if let Some(items) = result.get("contents").and_then(|c| c.as_array()) {
+        for item in items {
+            if let Some(t) = item.get("text").and_then(|t| t.as_str()) {
+                out.push(t.to_string());
+                continue;
+            }
+            if let Some(b) = item.get("blob").and_then(|b| b.as_str()) {
+                let uri = item.get("uri").and_then(|u| u.as_str()).unwrap_or("?");
+                let mime = item
+                    .get("mimeType")
+                    .and_then(|m| m.as_str())
+                    .unwrap_or("binary");
+                out.push(format!(
+                    "[binary resource {uri} ({mime}, {} bytes) omitted]",
+                    b.len()
+                ));
+                continue;
+            }
+            out.push(item.to_string());
+        }
+    }
+    if out.is_empty() {
+        // An unexpected shape should still be legible, not silently empty.
+        out.push(result.to_string());
+    }
+    crate::tools::truncate(&out.join("\n"))
+}
+
 /// MCP returns content blocks; the model only wants text.
 fn flatten_content(result: &serde_json::Value) -> String {
     let is_error = result
@@ -932,6 +1186,28 @@ mod tests {
     }
 
     #[test]
+    fn resource_tools_appear_only_when_a_server_has_resources() {
+        let mut specs = BTreeMap::new();
+        specs.insert("files".to_string(), spec("true"));
+        let mut m = Mcp::from_specs(Path::new("."), specs);
+        assert!(m.resource_defs().is_empty(), "no resources, no tools");
+        m.servers[0].resources.push(McpResource {
+            uri: "mem://notes".into(),
+            name: "notes".into(),
+            description: "test notes".into(),
+            mime_type: "text/plain".into(),
+        });
+        assert_eq!(m.resource_defs().len(), 2);
+        let listing = m.list_resources_text(None).expect("cached listing");
+        assert!(listing.contains("mem://notes"), "{listing}");
+        assert!(listing.contains("test notes"), "{listing}");
+        assert!(
+            m.list_resources_text(Some("other")).is_err(),
+            "filtering by an unknown server is an error, not an empty list"
+        );
+    }
+
+    #[test]
     fn disabled_servers_are_dropped_at_construction() {
         let mut specs = BTreeMap::new();
         specs.insert("on".to_string(), spec("true"));
@@ -999,8 +1275,7 @@ mod tests {
         );
     }
 
-    /// Drive the client against a real stdio MCP server.
-    ///
+    /// Drive the client against a real stdio MCP server.    ///
     /// The script speaks the protocol by hand: it emits a banner, a
     /// notification and a server→client `sampling/createMessage` before
     /// answering anything, pages `tools/list` across two pages, exposes a tool
@@ -1071,6 +1346,30 @@ mod tests {
                 .expect("tools/call");
             assert!(out.contains("ECHO:hi"), "{out}");
             assert!(out.contains("second block"), "{out}");
+
+            // Resources were discovered (two pages) and can be listed/read.
+            assert_eq!(m.servers[0].resources.len(), 2);
+            let listing = m.list_resources_text(None).expect("resource list");
+            assert!(listing.contains("mem://notes"), "{listing}");
+            assert!(listing.contains("mem://two"), "{listing}");
+            let body = m
+                .read_resource_text(None, "mem://notes", None)
+                .await
+                .expect("resources/read");
+            assert!(body.contains("note body"), "{body}");
+            // Only one server advertised these, so a URI alone is enough.
+            let err = m
+                .read_resource_text(None, "mem://missing", None)
+                .await
+                .unwrap_err();
+            assert!(format!("{err:#}").contains("mcp_list_resources"), "{err:#}");
+            // Built-in schemas only exist when something can be read.
+            let names: Vec<String> = m
+                .resource_defs()
+                .iter()
+                .map(|d| d.function.name.to_string())
+                .collect();
+            assert_eq!(names, vec![LIST_RESOURCES, READ_RESOURCE]);
 
             // A JSON-RPC error surfaces as an error, not as a silent empty.
             let err = m.call_tool(0, "boom", "{}", None).await.unwrap_err();

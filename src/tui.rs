@@ -17,6 +17,7 @@ use ratatui::{
     },
     Frame,
 };
+use std::path::PathBuf;
 use std::time::{Duration, Instant};
 use unicode_width::UnicodeWidthStr;
 
@@ -637,6 +638,8 @@ pub enum Action {
     OpenSlash(String),
     /// User answered a pending approval modal.
     Approve(bool),
+    /// User answered the startup folder-trust prompt.
+    TrustFolder(bool),
     /// "Always allow" — approve and switch to FULL AUTO for the session.
     ApproveAlways,
     /// Esc pressed while the agent is busy — request interruption.
@@ -662,8 +665,16 @@ enum Tap {
     ScrollHint,
     /// Inside the Ctrl+O overlay — dismisses it.
     OverlayClose,
+    /// Inside the scrollable diff window — dismisses it.
+    DiffClose,
     /// An approval-modal button, tagged with its key (`y`/`a`/`n`/esc).
     Approval(char),
+    /// Dismiss the info dialog (title bar or esc hint).
+    InfoClose,
+    /// Copy the info dialog body.
+    InfoCopy,
+    /// Folder-trust button: `true` trusts the folder, `false` declines.
+    Trust(bool),
     /// Confirm the open input modal.
     InputConfirm,
     /// Cancel the open input modal.
@@ -930,6 +941,38 @@ impl Picker {
     }
 }
 
+/// Modal scrollable diff viewer state. Opened explicitly by `/diff`; editing
+/// diffs render inline in the transcript instead.
+struct DiffWindow {
+    title: String,
+    files: Vec<crate::diff::FileDiff>,
+    /// Side-by-side compare view (old left, new right); `s` shows it,
+    /// `u` returns to unified.
+    split: bool,
+    /// First visible rendered row.
+    scroll: usize,
+    max_scroll: usize,
+    page: usize,
+    /// Rendered rows cached for `width` — streaming behind the window must not
+    /// re-highlight the whole diff every tick.
+    width: u16,
+    lines: Vec<Line<'static>>,
+}
+
+/// Centered scrollable text dialog for diagnostics (`/doctor`, `/status`,
+/// `/usage`, `/mcp`, `/lsp`, `/debug`). Copying the body is one key away so a
+/// bug report does not require selecting terminal text.
+struct InfoWindow {
+    title: String,
+    subtitle: String,
+    body: String,
+    scroll: usize,
+    max_scroll: usize,
+    page: usize,
+    /// Set after `c`: backend name or the copy error.
+    copy_note: Option<String>,
+}
+
 /// The full-screen TUI application state.
 pub struct Tui {
     pub input: String,
@@ -951,6 +994,10 @@ pub struct Tui {
     /// Modal text-input dialog (API keys, model ids) for /provider flows.
     pub input_modal: Option<InputModal>,
     pending_approval: Option<String>,
+    /// Startup folder-trust gate; no worker is spawned until answered.
+    pending_trust: Option<PathBuf>,
+    /// Scrollable diagnostics dialog floating over the transcript.
+    info_window: Option<InfoWindow>,
     /// Highlighted row in the slash-command suggestion popup.
     slash_sel: usize,
     /// Project files for `@mention` completion (relative paths, sorted).
@@ -979,6 +1026,10 @@ pub struct Tui {
     /// Ctrl+O output-expansion overlay (last tool results in full).
     overlay: bool,
     overlay_scroll: usize,
+    /// Scrollable diff viewer, opened by `/diff`.
+    diff_window: Option<DiffWindow>,
+    /// A drag scrolled the diff window; suppress tap-to-close on release.
+    diff_dragged: bool,
     /// Double-press Ctrl+C to quit (first press warns instead of exiting).
     last_ctrl_c: Option<Instant>,
     /// Brand banner pinned above the transcript (Ctrl+B toggles).
@@ -1039,6 +1090,8 @@ pub struct Tui {
     last_mouse_row: Option<u16>,
     /// A finger drag happened while a picker was open; suppress the tap.
     picker_dragged: bool,
+    /// A finger drag happened while the info dialog was open; suppress the tap.
+    info_dragged: bool,
 }
 
 /// Identity + counters rendered in the wide-terminal side dashboard.
@@ -1150,10 +1203,12 @@ pub(crate) const SLASH_COMMANDS: &[(&str, &str)] = &[
     ("/branch", "branch a new session from a checkpoint"),
     ("/image", "attach an image to your next message"),
     ("/status", "provider · model · session info"),
+    ("/copy", "copy the last answer to the clipboard"),
     ("/sidebar", "show · hide · auto side dashboard"),
     ("/usage", "tokens & cost this session"),
     ("/archive", "park a session aside"),
     ("/doctor", "environment diagnostics"),
+    ("/debug", "copy diagnostics for bug reports"),
     ("/update", "check for a new release and install it"),
     ("/mcp", "external MCP tool servers · status"),
     ("/lsp", "language servers · status"),
@@ -1192,6 +1247,396 @@ const TICK_MS: u64 = 100;
 /// Rows visible in the floating slash/@ suggestion popups (excluding border).
 const POPUP_MAX_VISIBLE: usize = 6;
 
+/// Colored, syntax-highlighted rows for a set of file diffs, wrapped to
+/// `width`. Shared by the transcript, the Ctrl+O overlay and the diff window.
+fn diff_rows(files: &[crate::diff::FileDiff], width: u16) -> Vec<Line<'static>> {
+    use crate::diff::LineKind;
+    let t = crate::theme::get();
+    let mut lines = Vec::new();
+    for f in files {
+        if f.is_empty() {
+            continue;
+        }
+        lines.push(Line::from(vec![
+            Span::styled("┌─ ", Style::default().fg(t.accent2)),
+            Span::styled(
+                f.path.clone(),
+                Style::default()
+                    .fg(t.accent2)
+                    .add_modifier(Modifier::BOLD),
+            ),
+        ]));
+        // Syntax-aware diff rows: token colors from the file's language over
+        // subtle add/remove backgrounds.
+        let lang = crate::syntax::lang_of(&f.path);
+        let mut syn_state = crate::syntax::SynState::default();
+        for dl in &f.lines {
+            let (bar, tint) = match dl.kind {
+                LineKind::Add => ("│", Some(t.add_bg)),
+                LineKind::Del => ("│", Some(t.del_bg)),
+                LineKind::Meta => ("│", None),
+                LineKind::Ctx => ("│", None),
+            };
+            let bar_style = match dl.kind {
+                LineKind::Add => Style::default().fg(t.success),
+                LineKind::Del => Style::default().fg(t.error),
+                LineKind::Meta => Style::default().fg(t.heading).add_modifier(Modifier::ITALIC),
+                LineKind::Ctx => Style::default().fg(t.dim),
+            };
+            // Meta lines (@@ headers) stay plain; code gets tokens. The sign
+            // keeps its strong kind color.
+            let content: Vec<Span<'static>> = match dl.kind {
+                LineKind::Meta => vec![Span::styled(
+                    dl.text.clone(),
+                    Style::default().fg(t.heading).add_modifier(Modifier::ITALIC),
+                )],
+                _ => {
+                    let base = match tint {
+                        Some(bg) => Style::default().bg(bg),
+                        None => Style::default(),
+                    };
+                    let mut spans: Vec<Span<'static>> = Vec::new();
+                    if let Some(rest) = dl
+                        .text
+                        .strip_prefix('+')
+                        .or_else(|| dl.text.strip_prefix('-'))
+                    {
+                        let sign_color = match dl.kind {
+                            LineKind::Add => t.success,
+                            _ => t.error,
+                        };
+                        spans.push(Span::styled(
+                            dl.text[..1].to_string(),
+                            base.fg(sign_color).add_modifier(Modifier::BOLD),
+                        ));
+                        spans.extend(crate::syntax::highlight_line(
+                            rest,
+                            lang,
+                            &mut syn_state,
+                            base,
+                        ));
+                    } else {
+                        spans.extend(crate::syntax::highlight_line(
+                            &dl.text,
+                            lang,
+                            &mut syn_state,
+                            base,
+                        ));
+                    }
+                    spans
+                }
+            };
+            for seg in crate::markdown::wrap_styled(&content, width.saturating_sub(4) as usize) {
+                let mut row = vec![Span::styled(bar.to_string(), bar_style)];
+                row.extend(seg.spans);
+                lines.push(Line::from(row));
+            }
+        }
+        lines.push(Line::from(Span::styled("└─", Style::default().fg(t.accent2))));
+    }
+    lines
+}
+
+/// Parse `@@ -old[,n] +new[,n] @@` into 1-based start lines.
+fn hunk_starts(line: &str) -> Option<(usize, usize)> {
+    let rest = line.strip_prefix("@@ -")?;
+    let mut parts = rest.split(' ');
+    let old = parts.next()?;
+    let new = parts.next()?.strip_prefix('+')?;
+    let start = |s: &str| s.split(',').next()?.parse::<usize>().ok();
+    Some((start(old)?, start(new)?))
+}
+
+/// Gutter width for the widest line number in these diffs.
+fn diff_number_width(files: &[crate::diff::FileDiff]) -> usize {
+    use crate::diff::LineKind;
+    let mut max = 0usize;
+    for f in files {
+        let (mut old, mut new) = (0usize, 0usize);
+        for dl in &f.lines {
+            match dl.kind {
+                LineKind::Meta => {
+                    if let Some((o, n)) = hunk_starts(&dl.text) {
+                        old = o;
+                        new = n;
+                    }
+                }
+                LineKind::Ctx => {
+                    old += 1;
+                    new += 1;
+                }
+                LineKind::Del => old += 1,
+                LineKind::Add => new += 1,
+            }
+            max = max.max(old).max(new);
+        }
+    }
+    max.max(9).to_string().len()
+}
+
+/// One half of a compare row: line number, sign and syntax-colored text,
+/// padded so the separator stays straight.
+fn split_cell(
+    cell: Option<(usize, crate::diff::LineKind, &str)>,
+    num_w: usize,
+    text_w: usize,
+    lang: &str,
+    state: &mut crate::syntax::SynState,
+) -> Vec<Span<'static>> {
+    use crate::diff::LineKind;
+    let t = crate::theme::get();
+    let bg = match cell.map(|c| c.1) {
+        Some(LineKind::Add) => Some(t.add_bg),
+        Some(LineKind::Del) => Some(t.del_bg),
+        _ => None,
+    };
+    let tint = |mut s: Style| {
+        if let Some(bg) = bg {
+            s = s.bg(bg);
+        }
+        s
+    };
+    let Some((num, kind, text)) = cell else {
+        return vec![Span::styled(
+            " ".repeat(num_w + 2 + text_w),
+            Style::default(),
+        )];
+    };
+    let mut spans = vec![Span::styled(
+        format!("{:>width$} ", num, width = num_w),
+        tint(Style::default().fg(t.dim)),
+    )];
+    let (sign, color) = match kind {
+        LineKind::Add => ('+', t.success),
+        LineKind::Del => ('-', t.error),
+        _ => (' ', t.text),
+    };
+    spans.push(Span::styled(
+        sign.to_string(),
+        tint(Style::default().fg(color).add_modifier(Modifier::BOLD)),
+    ));
+    let clipped = Tui::truncate_to(text.to_string(), text_w);
+    spans.extend(crate::syntax::highlight_line(
+        &clipped,
+        lang,
+        state,
+        tint(Style::default().fg(t.text)),
+    ));
+    let pad = text_w.saturating_sub(UnicodeWidthStr::width(clipped.as_str()));
+    if pad > 0 {
+        spans.push(Span::styled(" ".repeat(pad), tint(Style::default())));
+    }
+    spans
+}
+
+fn split_pair_line(
+    left: Option<(usize, crate::diff::LineKind, &str)>,
+    right: Option<(usize, crate::diff::LineKind, &str)>,
+    num_w: usize,
+    text_w: usize,
+    lang: &str,
+    old_state: &mut crate::syntax::SynState,
+    new_state: &mut crate::syntax::SynState,
+) -> Line<'static> {
+    let mut spans = split_cell(left, num_w, text_w, lang, old_state);
+    spans.push(Span::styled(
+        "│",
+        Style::default().fg(crate::theme::get().border),
+    ));
+    spans.extend(split_cell(right, num_w, text_w, lang, new_state));
+    Line::from(spans)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn emit_split_pairs(
+    lines: &mut Vec<Line<'static>>,
+    dels: &mut Vec<(usize, String)>,
+    adds: &mut Vec<(usize, String)>,
+    num_w: usize,
+    text_w: usize,
+    lang: &str,
+    old_state: &mut crate::syntax::SynState,
+    new_state: &mut crate::syntax::SynState,
+) {
+    use crate::diff::LineKind;
+    for i in 0..dels.len().max(adds.len()) {
+        let left = dels
+            .get(i)
+            .map(|(n, t)| (*n, LineKind::Del, t.as_str()));
+        let right = adds
+            .get(i)
+            .map(|(n, t)| (*n, LineKind::Add, t.as_str()));
+        lines.push(split_pair_line(
+            left, right, num_w, text_w, lang, old_state, new_state,
+        ));
+    }
+    dels.clear();
+    adds.clear();
+}
+
+/// GitHub-style compare view: old file on the left, new file on the right,
+/// paired change rows and a line-number gutter per side.
+fn split_rows(files: &[crate::diff::FileDiff], width: u16) -> Vec<Line<'static>> {
+    use crate::diff::LineKind;
+    let width = width as usize;
+    // Below this there is no room for a number gutter on each side.
+    if width < 24 {
+        return diff_rows(files, width as u16);
+    }
+    let t = crate::theme::get();
+    let num_w = diff_number_width(files);
+    let col_w = (width - 1) / 2;
+    let text_w = col_w.saturating_sub(num_w + 2);
+    let mut lines = Vec::new();
+    for f in files {
+        if f.is_empty() {
+            continue;
+        }
+        lines.push(Line::from(vec![
+            Span::styled("┌─ ", Style::default().fg(t.accent2)),
+            Span::styled(
+                f.path.clone(),
+                Style::default()
+                    .fg(t.accent2)
+                    .add_modifier(Modifier::BOLD),
+            ),
+            Span::styled(
+                format!("  +{} −{}", f.added, f.removed),
+                Style::default().fg(t.dim),
+            ),
+        ]));
+        let lang = crate::syntax::lang_of(&f.path);
+        let mut old_syn = crate::syntax::SynState::default();
+        let mut new_syn = crate::syntax::SynState::default();
+        let (mut old_no, mut new_no) = (0usize, 0usize);
+        let mut dels: Vec<(usize, String)> = Vec::new();
+        let mut adds: Vec<(usize, String)> = Vec::new();
+        for dl in &f.lines {
+            match dl.kind {
+                LineKind::Del => {
+                    dels.push((old_no, dl.text.get(1..).unwrap_or("").to_string()));
+                    old_no += 1;
+                }
+                LineKind::Add => {
+                    adds.push((new_no, dl.text.get(1..).unwrap_or("").to_string()));
+                    new_no += 1;
+                }
+                LineKind::Ctx => {
+                    emit_split_pairs(
+                        &mut lines,
+                        &mut dels,
+                        &mut adds,
+                        num_w,
+                        text_w,
+                        lang,
+                        &mut old_syn,
+                        &mut new_syn,
+                    );
+                    let text = dl.text.strip_prefix(' ').unwrap_or(&dl.text);
+                    lines.push(split_pair_line(
+                        Some((old_no, LineKind::Ctx, text)),
+                        Some((new_no, LineKind::Ctx, text)),
+                        num_w,
+                        text_w,
+                        lang,
+                        &mut old_syn,
+                        &mut new_syn,
+                    ));
+                    old_no += 1;
+                    new_no += 1;
+                }
+                LineKind::Meta => {
+                    if let Some((o, n)) = hunk_starts(&dl.text) {
+                        emit_split_pairs(
+                            &mut lines,
+                            &mut dels,
+                            &mut adds,
+                            num_w,
+                            text_w,
+                            lang,
+                            &mut old_syn,
+                            &mut new_syn,
+                        );
+                        old_no = o;
+                        new_no = n;
+                        lines.push(Line::from(Span::styled(
+                            dl.text.clone(),
+                            Style::default()
+                                .fg(t.heading)
+                                .add_modifier(Modifier::ITALIC),
+                        )));
+                    } else if dl.text.starts_with("\\ ") {
+                        emit_split_pairs(
+                            &mut lines,
+                            &mut dels,
+                            &mut adds,
+                            num_w,
+                            text_w,
+                            lang,
+                            &mut old_syn,
+                            &mut new_syn,
+                        );
+                        lines.push(Line::from(Span::styled(
+                            dl.text.clone(),
+                            Style::default().fg(t.dim).add_modifier(Modifier::ITALIC),
+                        )));
+                    }
+                    // `index`, `---` and `+++` headers are noise in compare view.
+                }
+            }
+        }
+        emit_split_pairs(
+            &mut lines,
+            &mut dels,
+            &mut adds,
+            num_w,
+            text_w,
+            lang,
+            &mut old_syn,
+            &mut new_syn,
+        );
+        lines.push(Line::from(Span::styled(
+            "└─",
+            Style::default().fg(t.accent2),
+        )));
+    }
+    lines
+}
+
+/// Split a tool preview into rows. The agent joins lines with `" ⏎ "` so a
+/// wrapped preview stays one logical line; old sessions and tests use `\n`.
+fn preview_rows(preview: &str) -> Vec<&str> {
+    if preview.contains(" ⏎ ") {
+        preview.split(" ⏎ ").collect()
+    } else {
+        preview.lines().collect()
+    }
+}
+
+/// Style for one line of raw diff output, or `None` for ordinary text.
+/// Lets git output render with the same add/remove vocabulary as edits.
+fn diff_text_style(line: &str) -> Option<Style> {
+    let t = crate::theme::get();
+    Some(match line {
+        l if l.starts_with("+++ ") || l.starts_with("--- ") => Style::default().fg(t.heading),
+        l if l.starts_with("@@") => Style::default()
+            .fg(t.heading)
+            .add_modifier(Modifier::ITALIC),
+        l if l.starts_with("diff --git")
+            || l.starts_with("index ")
+            || l.starts_with("new file")
+            || l.starts_with("deleted file")
+            || l.starts_with("similarity") =>
+        {
+            Style::default().fg(t.dim)
+        }
+        l if l.starts_with('+') => Style::default().fg(t.success).bg(t.add_bg),
+        l if l.starts_with('-') => Style::default().fg(t.error).bg(t.del_bg),
+        l if l.starts_with(' ') => Style::default().fg(t.gray),
+        _ => return None,
+    })
+}
+
 impl Tui {
     pub fn new() -> Self {
         Self {
@@ -1209,6 +1654,8 @@ impl Tui {
             picker: None,
             input_modal: None,
             pending_approval: None,
+            pending_trust: None,
+            info_window: None,
             slash_sel: 0,
             files: vec![],
             custom_cmds: vec![],
@@ -1225,6 +1672,8 @@ impl Tui {
             at_sel: 0,
             overlay: false,
             overlay_scroll: 0,
+            diff_window: None,
+            diff_dragged: false,
             last_ctrl_c: None,
             show_banner: true,
             sidebar: SidebarMode::Auto,
@@ -1251,6 +1700,7 @@ impl Tui {
             tap_targets: Vec::new(),
             last_mouse_row: None,
             picker_dragged: false,
+            info_dragged: false,
         }
     }
 
@@ -1412,9 +1862,9 @@ impl Tui {
     }
 
     /// Insert bracketed-paste content. Short pastes go in verbatim; big ones
-    /// (Claude/Codex-style: >3 lines or >800 chars) collapse to a
-    /// `[paste #N +L lines]` chip so the composer stays readable. The full
-    /// text expands back at submit; Backspace on a chip drops it whole.
+    /// (>3 lines or >800 chars) collapse to a `[paste #N +L lines]` chip so
+    /// the composer stays readable. The full text expands back at submit;
+    /// Backspace on a chip drops it whole.
     /// Never triggers submission — the user sends with Enter afterwards.
     pub fn insert_paste(&mut self, text: &str) {
         if self.input_modal.is_some() {
@@ -1423,7 +1873,9 @@ impl Tui {
             }
             return;
         }
-        if self.pending_approval.is_some() || self.picker.is_some() || self.overlay {
+        if self.pending_approval.is_some() || self.pending_trust.is_some() || self.picker.is_some() || self.overlay
+            || self.diff_window.is_some()
+        {
             return; // modals take over all input
         }
         let normalized = text.replace("\r\n", "\n").replace('\r', "\n");
@@ -1739,8 +2191,8 @@ impl Tui {
     }
 
     /// Delete the char immediately before the caret — or a whole paste chip
-    /// when the caret sits right behind one (chips delete atomically, like
-    /// Claude/Codex, instead of leaving a broken half-token behind).
+    /// when the caret sits right behind one (chips delete atomically instead
+    /// of leaving a broken half-token behind).
     fn backspace_at(&mut self) -> bool {
         if self.cursor == 0 || self.input.is_empty() {
             return false;
@@ -1833,9 +2285,174 @@ impl Tui {
         self.picker = Some(picker);
     }
 
+    /// Open the scrollable viewer on raw unified-diff text (`/diff` only —
+    /// editing diffs render inline in the transcript).
+    pub fn open_diff_text(&mut self, title: &str, text: &str) {
+        let files = crate::diff::parse_unified(text);
+        // Nothing to scroll: binary or mode-only changes. Keep the (small)
+        // raw output in the transcript instead of opening an empty window.
+        if files.is_empty() || files.iter().all(|f| f.is_empty()) {
+            self.push(Entry::Info(format!("{title}:\n{}", text.trim_end())));
+            return;
+        }
+        let added: usize = files.iter().map(|f| f.added).sum();
+        let removed: usize = files.iter().map(|f| f.removed).sum();
+        self.push(Entry::Info(format!(
+            "✎ {title}  +{added} −{removed}  · {} files",
+            files.len()
+        )));
+        self.show_diff(title.to_string(), files);
+    }
+
+    fn show_diff(&mut self, title: String, files: Vec<crate::diff::FileDiff>) {
+        // The window covers the whole screen; an approval request is modal and
+        // must stay answerable, so it wins until answered.
+        if self.pending_approval.is_some() {
+            return;
+        }
+        self.overlay = false;
+        self.info_window = None;
+        self.diff_window = Some(DiffWindow {
+            title,
+            files,
+            split: false,
+            scroll: 0,
+            max_scroll: 0,
+            page: 1,
+            width: 0,
+            lines: Vec::new(),
+        });
+    }
+
+    pub fn close_diff(&mut self) {
+        self.diff_window = None;
+        self.diff_dragged = false;
+    }
+
+    /// Switch between the side-by-side compare (`true`) and unified view.
+    fn set_diff_split(&mut self, split: bool) {
+        if let Some(w) = self.diff_window.as_mut() {
+            if w.split == split {
+                return;
+            }
+            w.split = split;
+            w.width = 0;
+            w.lines.clear();
+            w.scroll = 0;
+        }
+    }
+
+    fn scroll_diff(&mut self, delta: isize) {
+        if let Some(w) = self.diff_window.as_mut() {
+            w.scroll = (w.scroll as isize + delta).clamp(0, w.max_scroll as isize) as usize;
+        }
+    }
+
+    fn set_diff_scroll(&mut self, target: usize) {
+        if let Some(w) = self.diff_window.as_mut() {
+            w.scroll = target.min(w.max_scroll);
+        }
+    }
+
     pub fn open_approval(&mut self, detail: String) {
+        // The request must be answerable: dismiss anything covering it.
+        self.overlay = false;
+        self.close_diff();
+        self.info_window = None;
         self.push(Entry::Info(format!("Approval requested:\n{}", detail)));
         self.pending_approval = Some(detail);
+    }
+
+    /// Open the startup folder-access gate. The event loop stops after the
+    /// answer and the caller decides whether to start the worker.
+    pub fn open_trust_prompt(&mut self, path: PathBuf) {
+        self.pending_trust = Some(path);
+    }
+
+    /// Open a scrollable diagnostics dialog over the transcript.
+    pub fn open_info(
+        &mut self,
+        title: impl Into<String>,
+        subtitle: impl Into<String>,
+        body: impl Into<String>,
+    ) {
+        self.overlay = false;
+        self.close_diff();
+        self.info_window = Some(InfoWindow {
+            title: title.into(),
+            subtitle: subtitle.into(),
+            body: body.into(),
+            scroll: 0,
+            max_scroll: 0,
+            page: 1,
+            copy_note: None,
+        });
+    }
+
+    pub fn close_info(&mut self) {
+        self.info_window = None;
+    }
+
+    /// `/debug`: the metadata an issue report needs.
+    pub fn open_debug(&mut self) {
+        let secs = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_secs())
+            .unwrap_or(0);
+        let date = format!(
+            "{} {:02}:{:02}:{:02}Z",
+            crate::session::fmt_day(secs),
+            secs % 86_400 / 3600,
+            secs % 3_600 / 60,
+            secs % 60
+        );
+        let session = if self.dash.session_id.is_empty() {
+            "n/a"
+        } else {
+            self.dash.session_id.as_str()
+        };
+        let body = format!(
+            "{:<10} {}\n{:<10} {}\n{:<10} {}\n{:<10} {}\n{:<10} {}\n{:<10} {}\n{:<10} {}\n{:<10} {}",
+            "Version",
+            env!("CARGO_PKG_VERSION"),
+            "Date",
+            date,
+            "OS",
+            os_description(),
+            "Terminal",
+            std::env::var("TERM").unwrap_or_else(|_| "unknown".into()),
+            "Session",
+            session,
+            "Provider",
+            self.dash.provider,
+            "Model",
+            self.dash.model,
+            "Directory",
+            self.dash.cwd,
+        );
+        self.open_info("Debug", "Share this when reporting an issue", body);
+    }
+
+    fn scroll_info(&mut self, delta: isize) {
+        if let Some(w) = self.info_window.as_mut() {
+            w.scroll = (w.scroll as isize + delta).clamp(0, w.max_scroll as isize) as usize;
+        }
+    }
+
+    fn set_info_scroll(&mut self, target: usize) {
+        if let Some(w) = self.info_window.as_mut() {
+            w.scroll = target.min(w.max_scroll);
+        }
+    }
+
+    fn copy_info(&mut self) {
+        let Some(w) = self.info_window.as_mut() else {
+            return;
+        };
+        w.copy_note = Some(match crate::clipboard::copy(&w.body) {
+            Ok(backend) => format!("copied via {backend}"),
+            Err(e) => format!("copy failed: {e:#}"),
+        });
     }
 
     /// The suggestion popup is open while the user is still typing the
@@ -1967,13 +2584,14 @@ impl Tui {
                     Span::styled(if *ok { "✔ " } else { "✘ " }, Style::default().fg(color)),
                     Span::styled(name.clone(), Style::default().fg(color)),
                 ])];
-                for l in preview.lines().take(4) {
-                    lines.push(Line::from(Span::styled(
-                        format!("  {l}"),
-                        Style::default().fg(crate::theme::get().gray),
-                    )));
+                // The agent joins preview lines with " ⏎ "; split them back so
+                // a diff is one row per line and can carry diff colors.
+                let segs = preview_rows(preview);
+                for l in segs.iter().take(4) {
+                    let style = diff_text_style(l).unwrap_or(Style::default().fg(t.gray));
+                    lines.push(Line::from(Span::styled(format!("  {l}"), style)));
                 }
-                let hidden = preview.lines().count().saturating_sub(4);
+                let hidden = segs.len().saturating_sub(4);
                 if hidden > 0 {
                     lines.push(Line::from(Span::styled(
                         format!("  … +{hidden} lines (ctrl+o for full output)"),
@@ -1983,7 +2601,6 @@ impl Tui {
                 lines
             }
             Entry::ToolDiff { name, files } => {
-                use crate::diff::LineKind;
                 let total_add: usize = files.iter().map(|f| f.added).sum();
                 let total_del: usize = files.iter().map(|f| f.removed).sum();
                 let mut lines = vec![Line::from(vec![
@@ -2000,100 +2617,17 @@ impl Tui {
                             .add_modifier(Modifier::BOLD),
                     ),
                     Span::styled(
-                        format!("  +{total_add} −{total_del}"),
-                        Style::default().fg(Color::Gray),
+                        format!("  +{total_add}"),
+                        Style::default().fg(crate::theme::get().success),
+                    ),
+                    Span::styled(
+                        format!(" −{total_del}"),
+                        Style::default().fg(crate::theme::get().error),
                     ),
                 ])];
-                for f in files {
-                    if f.is_empty() {
-                        continue;
-                    }
-                    lines.push(Line::from(vec![
-                        Span::styled("┌─ ", Style::default().fg(crate::theme::get().accent2)),
-                        Span::styled(
-                            f.path.clone(),
-                            Style::default()
-                                .fg(crate::theme::get().accent2)
-                                .add_modifier(Modifier::BOLD),
-                        ),
-                    ]));
-                    // Syntax-aware diff rows: token colors from the file's
-                    // language over subtle add/remove backgrounds.
-                    let lang = crate::syntax::lang_of(&f.path);
-                    let mut syn_state = crate::syntax::SynState::default();
-                    for dl in &f.lines {
-                        let (bar, tint) = match dl.kind {
-                            LineKind::Add => ("│", Some(crate::theme::get().add_bg)),
-                            LineKind::Del => ("│", Some(crate::theme::get().del_bg)),
-                            LineKind::Meta => ("│", None),
-                            LineKind::Ctx => ("│", None),
-                        };
-                        let bar_style = match dl.kind {
-                            LineKind::Add => Style::default().fg(crate::theme::get().success),
-                            LineKind::Del => Style::default().fg(crate::theme::get().error),
-                            LineKind::Meta => Style::default()
-                                .fg(crate::theme::get().heading)
-                                .add_modifier(Modifier::ITALIC),
-                            LineKind::Ctx => Style::default().fg(crate::theme::get().dim),
-                        };
-                        // Meta lines (@@ headers) stay plain; code gets tokens.
-                        // The +/-/-sign keeps its strong kind color.
-                        let content: Vec<Span<'static>> = match dl.kind {
-                            LineKind::Meta => vec![Span::styled(
-                                dl.text.clone(),
-                                Style::default()
-                                    .fg(crate::theme::get().heading)
-                                    .add_modifier(Modifier::ITALIC),
-                            )],
-                            _ => {
-                                let base = match tint {
-                                    Some(bg) => Style::default().bg(bg),
-                                    None => Style::default(),
-                                };
-                                let mut spans: Vec<Span<'static>> = Vec::new();
-                                if let Some(rest) = dl
-                                    .text
-                                    .strip_prefix('+')
-                                    .or_else(|| dl.text.strip_prefix('-'))
-                                {
-                                    let sign_color = match dl.kind {
-                                        LineKind::Add => crate::theme::get().success,
-                                        _ => crate::theme::get().error,
-                                    };
-                                    spans.push(Span::styled(
-                                        dl.text[..1].to_string(),
-                                        base.fg(sign_color).add_modifier(Modifier::BOLD),
-                                    ));
-                                    spans.extend(crate::syntax::highlight_line(
-                                        rest,
-                                        lang,
-                                        &mut syn_state,
-                                        base,
-                                    ));
-                                } else {
-                                    spans.extend(crate::syntax::highlight_line(
-                                        &dl.text,
-                                        lang,
-                                        &mut syn_state,
-                                        base,
-                                    ));
-                                }
-                                spans
-                            }
-                        };
-                        for seg in
-                            crate::markdown::wrap_styled(&content, width.saturating_sub(4) as usize)
-                        {
-                            let mut row = vec![Span::styled(bar.to_string(), bar_style)];
-                            row.extend(seg.spans);
-                            lines.push(Line::from(row));
-                        }
-                    }
-                    lines.push(Line::from(Span::styled(
-                        "└─",
-                        Style::default().fg(crate::theme::get().accent2),
-                    )));
-                }
+                // Colored, syntax-aware rows right in the transcript; the
+                // scrollable window is reserved for explicit `/diff`.
+                lines.extend(diff_rows(files, width));
                 lines
             }
             Entry::Info(t) => t
@@ -2286,6 +2820,13 @@ impl Tui {
         self.last_slash_popup = None;
         self.last_at_popup = None;
 
+        // The startup trust gate owns the whole screen: it must be answered
+        // before any project UI can be interacted with.
+        if self.pending_trust.is_some() {
+            self.draw_trust_modal(f, area);
+            return;
+        }
+
         // Ctrl+O full-output overlay takes over the screen.
         if self.overlay {
             self.draw_overlay(f, area);
@@ -2304,6 +2845,12 @@ impl Tui {
                 self.draw_picker(f, area, &mut p);
                 self.picker = Some(p);
             }
+            return;
+        }
+
+        // Scrollable diff viewer (`/diff`) takes over the screen.
+        if self.diff_window.is_some() {
+            self.draw_diff_window(f, area);
             return;
         }
 
@@ -2717,6 +3264,12 @@ impl Tui {
         if let Some(dash_rect) = dash_area {
             self.draw_dashboard(f, dash_rect);
         }
+
+        // Diagnostics dialogs float over the finished frame so the transcript
+        // stays visible behind them.
+        if self.info_window.is_some() {
+            self.draw_info_window(f, area);
+        }
     }
 
     /// Compact one-line summary for narrow windows (no side dashboard).
@@ -2956,6 +3509,92 @@ impl Tui {
     /// Fixed dashboard column width on wide terminals.
     const DASH_WIDTH: u16 = 40;
 
+    /// Fullscreen startup gate. Warns before the session starts touching a
+    /// home/system/non-project folder and saves the answer.
+    fn draw_trust_modal(&mut self, f: &mut Frame, area: Rect) {
+        let Some(path) = self.pending_trust.clone() else {
+            return;
+        };
+        let theme = crate::theme::get();
+        let width = Self::modal_width(area.width);
+        let text_w = width.saturating_sub(4) as usize;
+        let mut lines: Vec<Line<'static>> = Vec::new();
+        for l in wrap_text(&path.display().to_string(), text_w) {
+            lines.push(Line::from(Span::styled(
+                l,
+                Style::default()
+                    .fg(theme.accent)
+                    .add_modifier(Modifier::BOLD),
+            )));
+        }
+        lines.push(Line::from(Span::styled(
+            "Trust this folder?",
+            Style::default()
+                .fg(theme.warning)
+                .add_modifier(Modifier::BOLD),
+        )));
+        lines.push(Line::from(String::new()));
+        for l in wrap_text(
+            "Laudacode can read, edit, and run files here, subject to your permission settings.",
+            text_w,
+        ) {
+            lines.push(Line::from(Span::styled(l, Style::default().fg(theme.gray))));
+        }
+        lines.push(Line::from(String::new()));
+        for l in wrap_text(
+            "Folder settings can run code automatically, even without a model request. Continue only if you trust these files.",
+            text_w,
+        ) {
+            lines.push(Line::from(Span::styled(l, Style::default().fg(theme.gray))));
+        }
+        lines.push(Line::from(String::new()));
+        lines.push(Line::from(Span::styled(
+            "Your trust decision will be saved.",
+            Style::default().fg(theme.dim),
+        )));
+        lines.push(Line::from(String::new()));
+        let yes_idx = lines.len();
+        lines.push(Line::from(key_hint("y", "Trust and continue")));
+        let no_idx = lines.len();
+        lines.push(Line::from(key_hint("n", "Back to Agent Command Center")));
+
+        let height = (lines.len() as u16 + 2)
+            .min(area.height.saturating_sub(2))
+            .max(6);
+        let rect = Rect {
+            x: area.x + (area.width.saturating_sub(width)) / 2,
+            y: area.y + (area.height.saturating_sub(height)) / 3,
+            width,
+            height,
+        };
+        let block = panel(
+            Some(Line::from(vec![
+                Span::styled("⚠ ", Style::default().fg(theme.warning)),
+                Span::styled(
+                    "folder access",
+                    Style::default()
+                        .fg(theme.warning)
+                        .add_modifier(Modifier::BOLD),
+                ),
+                Span::raw(" "),
+            ])),
+            Some(theme.warning),
+        );
+        f.render_widget(Clear, area);
+        f.render_widget(Paragraph::new(lines).block(block), rect);
+
+        let inner_w = rect.width.saturating_sub(2);
+        for (idx, trust) in [(yes_idx, true), (no_idx, false)] {
+            let y = rect.y + 1 + idx as u16;
+            if y < rect.y + rect.height.saturating_sub(1) {
+                self.tap_targets.push((
+                    Rect::new(rect.x + 1, y, inner_w, 1),
+                    Tap::Trust(trust),
+                ));
+            }
+        }
+    }
+
     /// Centered approval dialog: detail + y/a/n options.
     fn draw_approval_modal(&mut self, f: &mut Frame, area: Rect, detail: &str) {
         // Never wider than the screen: a fixed 40-col minimum clips the
@@ -3181,17 +3820,17 @@ impl Tui {
                         format!("{} {name}", if *ok { "✔" } else { "✘" }),
                         Style::default().fg(color).add_modifier(Modifier::BOLD),
                     )));
-                    for l in wrap_text(preview, inner_w as usize) {
-                        lines.push(Line::from(Span::styled(
-                            format!("  {l}"),
-                            Style::default().fg(theme.gray),
-                        )));
+                    for seg in preview_rows(preview) {
+                        let style = diff_text_style(seg)
+                            .unwrap_or(Style::default().fg(theme.gray));
+                        for l in wrap_text(seg, inner_w.saturating_sub(2) as usize) {
+                            lines.push(Line::from(Span::styled(format!("  {l}"), style)));
+                        }
                     }
                     lines.push(Line::from(Span::raw(String::new())));
                 }
-                Entry::ToolDiff { .. } => {
-                    // Full colored rendering reuses the transcript pipeline.
-                    lines.extend(Self::entry_lines(e, inner_w));
+                Entry::ToolDiff { files, .. } => {
+                    lines.extend(diff_rows(files, inner_w));
                     lines.push(Line::from(Span::raw(String::new())));
                 }
                 _ => {}
@@ -3222,6 +3861,211 @@ impl Tui {
                 &mut sb,
             );
         }
+    }
+
+    /// Full-screen scrollable diff viewer with a footer of key hints.
+    fn draw_diff_window(&mut self, f: &mut Frame, area: Rect) {
+        let theme = crate::theme::get();
+        f.render_widget(Clear, area);
+        // A tap anywhere dismisses the window (a drag is consumed in on_mouse).
+        self.tap_targets.push((area, Tap::DiffClose));
+        let Some(win) = self.diff_window.as_mut() else {
+            return;
+        };
+        let added: usize = win.files.iter().map(|f| f.added).sum();
+        let removed: usize = win.files.iter().map(|f| f.removed).sum();
+        let block = panel(
+            Some(Line::from(vec![
+                Span::styled("✎ ", Style::default().fg(theme.accent)),
+                Span::styled(
+                    win.title.clone(),
+                    Style::default()
+                        .fg(theme.accent)
+                        .add_modifier(Modifier::BOLD),
+                ),
+                Span::styled(format!("  +{added}"), Style::default().fg(theme.success)),
+                Span::styled(format!(" −{removed}"), Style::default().fg(theme.error)),
+                Span::styled("  esc close ", Style::default().fg(theme.dim)),
+            ])),
+            Some(theme.accent),
+        );
+        let inner = block.inner(area);
+        let rows =
+            Layout::vertical([Constraint::Min(1), Constraint::Length(1)]).split(inner);
+        let content_w = rows[0].width.max(20);
+        if win.width != content_w || win.lines.is_empty() {
+            win.lines = if win.split {
+                split_rows(&win.files, content_w)
+            } else {
+                diff_rows(&win.files, content_w)
+            };
+            win.width = content_w;
+        }
+        let visible = rows[0].height as usize;
+        win.page = visible.max(1);
+        win.max_scroll = win.lines.len().saturating_sub(visible);
+        win.scroll = win.scroll.min(win.max_scroll);
+        let shown: Vec<Line<'static>> = win
+            .lines
+            .iter()
+            .skip(win.scroll)
+            .take(visible)
+            .cloned()
+            .collect();
+        let (scroll, max_scroll, total) = (win.scroll, win.max_scroll, win.lines.len());
+        f.render_widget(block, area);
+        f.render_widget(Paragraph::new(shown), rows[0]);
+        if max_scroll > 0 {
+            let mut sb = ScrollbarState::new(max_scroll).position(scroll);
+            f.render_stateful_widget(
+                Scrollbar::new(ScrollbarOrientation::VerticalRight)
+                    .style(Style::default().fg(theme.border))
+                    .begin_symbol(None)
+                    .end_symbol(None),
+                rows[0],
+                &mut sb,
+            );
+        }
+        let mut hints = Vec::new();
+        if rows[1].width >= 46 {
+            hints.push(Span::styled(
+                format!(" {total} rows  "),
+                Style::default().fg(theme.dim),
+            ));
+        }
+        if rows[1].width >= 37 {
+            hints.extend(key_hint("↑↓", "scroll"));
+            hints.push(Span::raw("  "));
+        }
+        hints.extend(if win.split {
+            key_hint("u", "unified")
+        } else {
+            key_hint("s", "split")
+        });
+        hints.push(Span::raw("  "));
+        hints.extend(key_hint("esc", "close"));
+        f.render_widget(Paragraph::new(Line::from(hints)), rows[1]);
+    }
+
+    /// Centered scrollable diagnostics dialog, drawn last so it floats over
+    /// the transcript. `esc` closes and `c` copies the body.
+    fn draw_info_window(&mut self, f: &mut Frame, area: Rect) {
+        let Some(mut win) = self.info_window.take() else {
+            return;
+        };
+        let theme = crate::theme::get();
+        let width = area
+            .width
+            .saturating_sub(4)
+            .clamp(20, 78)
+            .min(area.width);
+        let body_w = width.saturating_sub(2).max(1);
+        let count = Paragraph::new(win.body.as_str())
+            .wrap(Wrap { trim: false })
+            .line_count(body_w);
+        let height = ((count as u16) + 5)
+            .min(area.height.saturating_sub(2))
+            .max(7)
+            .min(area.height);
+        let rect = Rect {
+            x: area.x + (area.width.saturating_sub(width)) / 2,
+            y: area.y + (area.height.saturating_sub(height)) / 3,
+            width,
+            height,
+        };
+        let block = panel(
+            Some(Line::from(vec![
+                Span::styled("◆ ", Style::default().fg(theme.accent)),
+                Span::styled(
+                    win.title.clone(),
+                    Style::default()
+                        .fg(theme.accent)
+                        .add_modifier(Modifier::BOLD),
+                ),
+            ])),
+            Some(theme.accent),
+        );
+        let inner = block.inner(rect);
+        f.render_widget(Clear, rect);
+        f.render_widget(block, rect);
+        let rows = Layout::vertical([
+            Constraint::Length(1), // subtitle
+            Constraint::Length(1), // breathing room
+            Constraint::Min(1),    // scrollable body
+            Constraint::Length(1), // hints
+        ])
+        .split(inner);
+        f.render_widget(
+            Paragraph::new(win.subtitle.as_str())
+                .style(Style::default().fg(theme.dim))
+                .wrap(Wrap { trim: false }),
+            rows[0],
+        );
+        win.page = rows[2].height.max(1) as usize;
+        win.max_scroll = count.saturating_sub(win.page);
+        win.scroll = win.scroll.min(win.max_scroll);
+        f.render_widget(
+            Paragraph::new(win.body.as_str())
+                .wrap(Wrap { trim: false })
+                .scroll((win.scroll as u16, 0)),
+            rows[2],
+        );
+        if win.max_scroll > 0 {
+            let mut sb = ScrollbarState::new(win.max_scroll).position(win.scroll);
+            f.render_stateful_widget(
+                Scrollbar::new(ScrollbarOrientation::VerticalRight)
+                    .style(Style::default().fg(theme.border))
+                    .begin_symbol(None)
+                    .end_symbol(None),
+                rows[2],
+                &mut sb,
+            );
+        }
+        // Copy sits at the bottom-right, matching the dialog idiom used by
+        // other terminal agents; the result replaces the scroll hint.
+        let esc = key_hint("esc", "close");
+        let copy = key_hint("c", "copy");
+        let w_of = |spans: &[Span]| -> u16 {
+            spans
+                .iter()
+                .map(|s| UnicodeWidthStr::width(s.content.as_ref()) as u16)
+                .sum()
+        };
+        let (esc_w, copy_w) = (w_of(&esc), w_of(&copy));
+        let foot = Layout::horizontal([
+            Constraint::Min(0),
+            Constraint::Length(esc_w + 1 + copy_w),
+        ])
+        .split(rows[3]);
+        let left = match win.copy_note.as_deref() {
+            Some(note) => Line::from(Span::styled(note.to_string(), Style::default().fg(theme.gray))),
+            None if win.max_scroll > 0 => Line::from(key_hint("↑↓", "scroll")),
+            None => Line::from(""),
+        };
+        f.render_widget(Paragraph::new(left), foot[0]);
+        let mut right = esc;
+        right.push(Span::raw(" "));
+        right.extend(copy);
+        f.render_widget(
+            Paragraph::new(Line::from(right)).alignment(ratatui::layout::Alignment::Right),
+            foot[1],
+        );
+
+        // Touch targets mirror the keys: the footer chips plus the title bar
+        // (a natural "close" affordance).
+        self.tap_targets.push((
+            Rect::new(rect.x + 1, rect.y, rect.width.saturating_sub(2), 1),
+            Tap::InfoClose,
+        ));
+        self.tap_targets.push((
+            Rect::new(foot[1].x, foot[1].y, esc_w, 1),
+            Tap::InfoClose,
+        ));
+        self.tap_targets.push((
+            Rect::new(foot[1].x + foot[1].width - copy_w, foot[1].y, copy_w, 1),
+            Tap::InfoCopy,
+        ));
+        self.info_window = Some(win);
     }
 
     /// Floating suggestion list above the composer while typing a command.
@@ -3555,6 +4399,70 @@ impl Tui {
             self.cursor = self.cursor.min(char_count);
         }
 
+        // Folder trust is the first gate: no other key does anything until
+        // the user trusts the folder or declines.
+        if self.pending_trust.is_some() {
+            return match key.code {
+                KeyCode::Char('y') | KeyCode::Char('Y') => {
+                    self.pending_trust = None;
+                    Action::TrustFolder(true)
+                }
+                KeyCode::Char('n') | KeyCode::Char('N') | KeyCode::Esc => {
+                    self.pending_trust = None;
+                    Action::TrustFolder(false)
+                }
+                _ => Action::None,
+            };
+        }
+
+        // Info dialog is modal: scroll, copy the body, or close.
+        if self.info_window.is_some() {
+            let page = self.info_window.as_ref().map(|w| w.page).unwrap_or(1) as isize;
+            match key.code {
+                KeyCode::Esc => self.close_info(),
+                KeyCode::Char('c') => self.copy_info(),
+                KeyCode::Up | KeyCode::Char('k') => self.scroll_info(-1),
+                KeyCode::Down | KeyCode::Char('j') => self.scroll_info(1),
+                KeyCode::PageUp => self.scroll_info(-page),
+                KeyCode::PageDown => self.scroll_info(page),
+                KeyCode::Home => self.set_info_scroll(0),
+                KeyCode::End => {
+                    let max = self
+                        .info_window
+                        .as_ref()
+                        .map(|w| w.max_scroll)
+                        .unwrap_or(0);
+                    self.set_info_scroll(max);
+                }
+                _ => {}
+            }
+            return Action::None;
+        }
+
+        // Diff viewer is modal: scroll keys plus esc/ctrl+o to close.
+        if self.diff_window.is_some() {
+            let page = self.diff_window.as_ref().map(|w| w.page).unwrap_or(1) as isize;
+            match key.code {
+                KeyCode::Esc => self.close_diff(),
+                KeyCode::Char('o') if key.modifiers.contains(KeyModifiers::CONTROL) => {
+                    self.close_diff()
+                }
+                KeyCode::Char('s') => self.set_diff_split(true),
+                KeyCode::Char('u') => self.set_diff_split(false),
+                KeyCode::Up | KeyCode::Char('k') => self.scroll_diff(-1),
+                KeyCode::Down | KeyCode::Char('j') => self.scroll_diff(1),
+                KeyCode::PageUp => self.scroll_diff(-page),
+                KeyCode::PageDown => self.scroll_diff(page),
+                KeyCode::Home => self.set_diff_scroll(0),
+                KeyCode::End => {
+                    let max = self.diff_window.as_ref().map(|w| w.max_scroll).unwrap_or(0);
+                    self.set_diff_scroll(max);
+                }
+                _ => {}
+            }
+            return Action::None;
+        }
+
         // Ctrl+O output overlay takes over all keys.
         if self.overlay {
             return match key.code {
@@ -3795,7 +4703,11 @@ impl Tui {
         // transcript underneath.
         match me.kind {
             MouseEventKind::ScrollUp => {
-                if self.picker.is_some() {
+                if self.info_window.is_some() {
+                    self.scroll_info(-3);
+                } else if self.diff_window.is_some() {
+                    self.scroll_diff(-3);
+                } else if self.picker.is_some() {
                     if let Some(p) = self.picker.as_mut() {
                         p.scroll_selection(-3);
                     }
@@ -3805,7 +4717,11 @@ impl Tui {
                 return None;
             }
             MouseEventKind::ScrollDown => {
-                if self.picker.is_some() {
+                if self.info_window.is_some() {
+                    self.scroll_info(3);
+                } else if self.diff_window.is_some() {
+                    self.scroll_diff(3);
+                } else if self.picker.is_some() {
                     if let Some(p) = self.picker.as_mut() {
                         p.scroll_selection(3);
                     }
@@ -3825,13 +4741,21 @@ impl Tui {
             MouseEventKind::Down(MouseButton::Left) => {
                 self.last_mouse_row = Some(me.row);
                 self.picker_dragged = false;
+                self.diff_dragged = false;
+                self.info_dragged = false;
                 return None;
             }
             MouseEventKind::Moved => {
                 if let Some(prev_row) = self.last_mouse_row.replace(me.row) {
                     let delta = me.row as isize - prev_row as isize;
                     if delta != 0 {
-                        if self.picker.is_some() {
+                        if self.info_window.is_some() {
+                            self.info_dragged = true;
+                            self.scroll_info(-delta);
+                        } else if self.diff_window.is_some() {
+                            self.diff_dragged = true;
+                            self.scroll_diff(-delta);
+                        } else if self.picker.is_some() {
                             self.picker_dragged = true;
                             if let Some(p) = self.picker.as_mut() {
                                 p.scroll_selection(delta);
@@ -3848,6 +4772,14 @@ impl Tui {
             MouseEventKind::Up(MouseButton::Left) => {
                 // A drag must not also fire the row it ended on.
                 self.last_mouse_row = None;
+                if self.info_dragged {
+                    self.info_dragged = false;
+                    return None;
+                }
+                if self.diff_dragged {
+                    self.diff_dragged = false;
+                    return None;
+                }
                 if self.picker.is_some() && self.picker_dragged {
                     self.picker_dragged = false;
                     return None;
@@ -3857,6 +4789,7 @@ impl Tui {
             MouseEventKind::Up(_) => {
                 self.last_mouse_row = None;
                 self.picker_dragged = false;
+                self.info_dragged = false;
                 return None;
             }
             _ => {}
@@ -3867,6 +4800,12 @@ impl Tui {
         // popups register last, so their rows beat any chrome they cover.
         if let Some(action) = self.tap_hit(pos) {
             return Some(action);
+        }
+
+        // The info dialog is modal: a tap outside it must not reach the UI
+        // underneath.
+        if self.info_window.is_some() {
+            return None;
         }
 
         // Tapping inside an open picker selects + confirms that row.
@@ -3919,6 +4858,11 @@ impl Tui {
                 self.overlay = false;
                 Some(Action::None)
             }
+            // Diff window — tapping anywhere dismisses it.
+            Tap::DiffClose => {
+                self.close_diff();
+                Some(Action::None)
+            }
             // Hint chips stand in for their keys on touch screens.
             Tap::HintChip(i) => self.hint_chip_action(i),
             Tap::Approval(c) => match c {
@@ -3928,6 +4872,18 @@ impl Tui {
                 // esc — same as the modal's Esc handling: deny and close.
                 _ => Some(Action::Approve(false)),
             },
+            Tap::Trust(trust) => {
+                self.pending_trust = None;
+                Some(Action::TrustFolder(trust))
+            }
+            Tap::InfoCopy => {
+                self.copy_info();
+                Some(Action::None)
+            }
+            Tap::InfoClose => {
+                self.close_info();
+                Some(Action::None)
+            }
             // Confirm the input modal with its current value.
             Tap::InputConfirm => {
                 let value = self.input_modal.as_ref().map(|m| m.value.clone())?;
@@ -4328,6 +5284,20 @@ pub fn wrap_composer(text: &str, w: usize) -> Vec<String> {
 }
 
 /// Naive greedy word-wrap that respects existing newlines.
+/// `Linux 4.19.191+ (arm64)` when /proc is readable, otherwise the Rust
+/// target triple pieces. Used by the `/debug` report.
+fn os_description() -> String {
+    let arch = match std::env::consts::ARCH {
+        "aarch64" => "arm64",
+        other => other,
+    };
+    #[cfg(target_os = "linux")]
+    if let Ok(release) = std::fs::read_to_string("/proc/sys/kernel/osrelease") {
+        return format!("Linux {} ({arch})", release.trim());
+    }
+    format!("{} ({arch})", std::env::consts::OS)
+}
+
 fn wrap_text(text: &str, width: usize) -> Vec<String> {
     let w = width.max(10);
     let mut out = Vec::new();
@@ -5137,7 +6107,7 @@ mod tests {
         let mut t = Tui::new();
         t.dash.set_session(
             "d1046d10-7df0-4db5-b005-13cc48433fde",
-            "stealth/ox-alpha",
+            "gpt-4o-mini",
             "openrouter",
             "~/Laudacode",
             23,
@@ -5163,7 +6133,7 @@ mod tests {
             .collect();
         let joined = text.join("\n");
         assert!(joined.contains("d1046d10-7df0…"), "{joined}");
-        assert!(joined.contains("ox-alpha"));
+        assert!(joined.contains("gpt-4o-mini"));
         assert!(joined.contains("BUILD"), "mode row present");
         // Latest request wins.
         assert!(
@@ -5554,7 +6524,7 @@ mod tests {
     }
 
     #[test]
-    fn tool_diffs_render_in_color() {
+    fn tool_diffs_render_inline_without_opening_the_viewer() {
         use crate::diff::unified_diff;
         let d = unified_diff("src/lib.rs", "a\nb\n", "a\nc\n", 1);
         let mut t = Tui::new();
@@ -5562,25 +6532,18 @@ mod tests {
             name: "edit_file".into(),
             files: vec![d],
         });
-        let lines = line_texts(&t, 60);
-        let joined = lines.join("\n");
+        // Editing keeps the transcript as the main view; no full-screen window.
+        assert!(t.diff_window.is_none(), "edits must not take over the screen");
+        let joined = line_texts(&t, 60).join("\n");
         assert!(joined.contains("✎ edit_file"), "{joined}");
-        // The per-file header carries only the path: the counts already
-        // appear on the summary line above it, and repeating them read as a
-        // rendering glitch.
         assert!(joined.contains("┌─ src/lib.rs"), "{joined}");
-        assert!(
-            !joined.contains("src/lib.rs (+1"),
-            "per-file counts are duplicated: {joined}"
-        );
         assert!(joined.contains("│-b"), "{joined}");
         assert!(joined.contains("│+c"), "{joined}");
-        // Colors are attached to the right kinds: the bar keeps its
-        // kind color while the content row is syntax-highlighted.
-        let mut probe = clone_shallow(&t);
-        probe.ensure_render_cache(60);
-        let add_line = probe
-            .cached_lines
+
+        // Colors attached to the right kinds: the bar keeps its kind color
+        // while the content row is syntax-highlighted.
+        let rendered = Tui::entry_lines(&t.entries[0], 60);
+        let add = rendered
             .iter()
             .find(|l| {
                 l.spans.len() >= 3
@@ -5588,24 +6551,11 @@ mod tests {
                     && l.spans[1].content == "+"
                     && l.spans[2].content == "c"
             })
-            .unwrap_or_else(|| panic!("no +c diff line"));
-        assert_eq!(
-            add_line.spans[0].style.fg,
-            Some(crate::theme::get().success),
-            "add bar green"
-        );
-        assert_eq!(
-            add_line.spans[1].style.fg,
-            Some(crate::theme::get().success),
-            "+ sign stays green"
-        );
-        assert_eq!(
-            add_line.spans[2].style.bg,
-            Some(crate::theme::get().add_bg),
-            "add tint behind content"
-        );
-        let del_line = probe
-            .cached_lines
+            .unwrap_or_else(|| panic!("no +c row"));
+        assert_eq!(add.spans[0].style.fg, Some(crate::theme::get().success));
+        assert_eq!(add.spans[1].style.fg, Some(crate::theme::get().success));
+        assert_eq!(add.spans[2].style.bg, Some(crate::theme::get().add_bg));
+        let del = rendered
             .iter()
             .find(|l| {
                 l.spans.len() >= 3
@@ -5614,16 +6564,154 @@ mod tests {
                     && l.spans[2].content == "b"
             })
             .unwrap();
-        assert_eq!(
-            del_line.spans[0].style.fg,
-            Some(crate::theme::get().error),
-            "del bar red"
+        assert_eq!(del.spans[0].style.fg, Some(crate::theme::get().error));
+        assert_eq!(del.spans[2].style.bg, Some(crate::theme::get().del_bg));
+    }
+
+    #[test]
+    fn diff_viewer_scrolls_and_closes() {
+        let text = "diff --git a/a.rs b/a.rs\n--- a/a.rs\n+++ b/a.rs\n@@ -1 +1 @@\n-old\n+new\n";
+        let mut t = Tui::new();
+        t.open_diff_text("git diff", text);
+        assert!(t.diff_window.is_some());
+        assert!(!t.diff_window.as_ref().unwrap().split, "unified by default");
+        let key = |code| KeyEvent::new(code, KeyModifiers::NONE);
+        t.on_key(key(KeyCode::Char('s')));
+        assert!(t.diff_window.as_ref().unwrap().split, "s shows split");
+        t.on_key(key(KeyCode::Char('u')));
+        assert!(!t.diff_window.as_ref().unwrap().split, "u shows unified");
+        if let Some(w) = t.diff_window.as_mut() {
+            w.max_scroll = 20;
+            w.page = 5;
+        }
+        t.on_key(key(KeyCode::Down));
+        assert_eq!(t.diff_window.as_ref().unwrap().scroll, 1);
+        t.on_key(key(KeyCode::PageDown));
+        assert_eq!(t.diff_window.as_ref().unwrap().scroll, 6);
+        t.on_key(key(KeyCode::End));
+        assert_eq!(t.diff_window.as_ref().unwrap().scroll, 20);
+        t.on_key(key(KeyCode::Home));
+        assert_eq!(t.diff_window.as_ref().unwrap().scroll, 0);
+        t.on_key(key(KeyCode::Esc));
+        assert!(t.diff_window.is_none(), "esc closes the viewer");
+    }
+
+    #[test]
+    fn info_dialog_scrolls_clamps_and_closes() {
+        use ratatui::backend::TestBackend;
+        use ratatui::Terminal;
+        let mut t = Tui::new();
+        let body = (1..=60)
+            .map(|i| format!("row {i}"))
+            .collect::<Vec<_>>()
+            .join("\n");
+        t.open_info("Doctor", "Environment diagnostics", body);
+        let key = |code| KeyEvent::new(code, KeyModifiers::NONE);
+        // Render at phone size so max_scroll/page reflect real geometry.
+        let mut terminal = Terminal::new(TestBackend::new(40, 16)).unwrap();
+        terminal.draw(|f| t.draw(f)).unwrap();
+        let max = t.info_window.as_ref().unwrap().max_scroll;
+        assert!(max > 0, "60 rows must overflow a 16-row screen");
+        assert!(t
+            .tap_targets
+            .iter()
+            .any(|(_, tap)| matches!(tap, Tap::InfoCopy)));
+        assert!(t
+            .tap_targets
+            .iter()
+            .any(|(_, tap)| matches!(tap, Tap::InfoClose)));
+        t.on_key(key(KeyCode::Down));
+        assert_eq!(t.info_window.as_ref().unwrap().scroll, 1);
+        t.on_key(key(KeyCode::End));
+        assert_eq!(t.info_window.as_ref().unwrap().scroll, max);
+        t.on_key(key(KeyCode::PageUp));
+        assert!(t.info_window.as_ref().unwrap().scroll < max);
+        t.on_key(key(KeyCode::Esc));
+        assert!(t.info_window.is_none(), "esc closes the dialog");
+    }
+
+    #[test]
+    fn debug_dialog_reports_environment() {
+        let mut t = Tui::new();
+        t.dash.set_session(
+            "a1b2c3d4e5f6g",
+            "openai/gpt-4o-mini",
+            "openrouter",
+            "~/Laudacode",
+            3,
         );
-        assert_eq!(
-            del_line.spans[2].style.bg,
-            Some(crate::theme::get().del_bg),
-            "del tint behind content"
-        );
+        t.open_debug();
+        let w = t.info_window.as_ref().unwrap();
+        assert_eq!(w.title, "Debug");
+        for needle in [
+            env!("CARGO_PKG_VERSION"),
+            "OS",
+            "Terminal",
+            "Session",
+            "openrouter",
+            "openai/gpt-4o-mini",
+        ] {
+            assert!(w.body.contains(needle), "missing {needle:?} in {}", w.body);
+        }
+    }
+
+    #[test]
+    fn split_view_pairs_old_and_new_with_line_numbers() {
+        let text = "diff --git a/a.rs b/a.rs\n--- a/a.rs\n+++ b/a.rs\n\
+                    @@ -1,3 +1,3 @@\n-old\n+new\n same\n+extra\n";
+        let files = crate::diff::parse_unified(text);
+        let rows = split_rows(&files, 80);
+        let joined: Vec<String> = rows
+            .iter()
+            .map(|l| l.spans.iter().map(|s| s.content.as_ref()).collect())
+            .collect();
+        let row = |needle: &str| {
+            joined
+                .iter()
+                .find(|r| r.contains(needle))
+                .unwrap_or_else(|| panic!("no row with {needle:?}: {joined:#?}"))
+        };
+
+        // A deletion and an addition share one row, numbered from the hunk.
+        let changed = row("+new");
+        assert!(changed.contains("1 -old"), "{changed}");
+        assert!(changed.contains("1 +new"), "{changed}");
+
+        // Context is shown on both sides with advanced numbers.
+        let ctx = row("same");
+        assert_eq!(ctx.matches("same").count(), 2, "{ctx}");
+        assert!(ctx.contains("2  same"), "{ctx}");
+
+        // An extra addition only fills the right column.
+        let extra = row("+extra");
+        assert!(extra.contains("3 +extra"), "{extra}");
+        let extra_span = rows
+            .iter()
+            .flat_map(|l| l.spans.iter())
+            .find(|s| s.content.contains("extra"))
+            .unwrap();
+        assert_eq!(extra_span.style.bg, Some(crate::theme::get().add_bg));
+    }
+
+    #[test]
+    fn trust_prompt_answers_y_and_n_and_blocks_other_keys() {
+        let key = |code| KeyEvent::new(code, KeyModifiers::NONE);
+        let mut t = Tui::new();
+        t.open_trust_prompt(PathBuf::from("/tmp/untrusted"));
+        assert!(matches!(t.on_key(key(KeyCode::Char('x'))), Action::None));
+        assert!(t.pending_trust.is_some(), "other keys must not dismiss it");
+        assert!(matches!(
+            t.on_key(key(KeyCode::Char('n'))),
+            Action::TrustFolder(false)
+        ));
+        assert!(t.pending_trust.is_none());
+
+        t.open_trust_prompt(PathBuf::from("/tmp/untrusted"));
+        assert!(matches!(
+            t.on_key(key(KeyCode::Char('y'))),
+            Action::TrustFolder(true)
+        ));
+        assert!(t.pending_trust.is_none());
     }
 
     #[test]
@@ -6026,7 +7114,7 @@ mod tests {
                         vec![
                             PickerRow::new(
                                 "openrouter",
-                                "stealth/ox-alpha · https://openrouter.ai/api/v1",
+                                "openai/gpt-4o-mini · https://openrouter.ai/api/v1",
                             )
                             .badge("active"),
                             PickerRow::new("ollama", "qwen3:8b · http://localhost:11434/v1"),
@@ -6070,7 +7158,7 @@ mod tests {
                     t.open_picker_rows(
                         "model",
                         vec![
-                            PickerRow::new("stealth/ox-alpha", "").badge("active"),
+                            PickerRow::new("openai/gpt-4o-mini", "").badge("active"),
                             PickerRow::new("anthropic/claude-sonnet-4.5", ""),
                             PickerRow::new("google/gemini-2.5-pro", ""),
                             PickerRow::new("openai/gpt-5-codex", ""),
@@ -6166,12 +7254,43 @@ rejects the handshake."
                     t.pending_approval = Some("run_command: rm -rf target/".into());
                 }),
             ),
+            (
+                "folder trust",
+                Box::new(|t: &mut Tui| {
+                    t.open_trust_prompt(std::path::PathBuf::from(
+                        "/data/data/com.termux/files/home",
+                    ));
+                }),
+            ),
+            (
+                "diff viewer (split)",
+                Box::new(|t: &mut Tui| {
+                    t.open_diff_text(
+                        "git diff",
+                        "diff --git a/src/lsp.rs b/src/lsp.rs\n\
+                         --- a/src/lsp.rs\n\
+                         +++ b/src/lsp.rs\n\
+                         @@ -10,3 +10,3 @@\n\
+                         -    c.stdin.write_all(msg.as_bytes())?;\n\
+                         +    let body = to_vec(msg)?;\n\
+                         +    c.stdin.write_all(&framed).await?;\n\
+                         \x20    c.stdin.flush().await?;\n",
+                    );
+                    t.set_diff_split(true);
+                }),
+            ),
+            (
+                "debug dialog",
+                Box::new(|t: &mut Tui| {
+                    t.open_debug();
+                }),
+            ),
         ];
         for (name, setup) in scenarios {
             let mut t = Tui::new();
             t.dash.set_session(
                 "a1b2c3d4e5f6g",
-                "stealth/ox-alpha",
+                "openai/gpt-4o-mini",
                 "openrouter",
                 "/home/u/Laudacode",
                 4,

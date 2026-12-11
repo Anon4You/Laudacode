@@ -191,6 +191,9 @@ pub struct Config {
     pub recent_models: Vec<RecentModel>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub approval_mode: Option<String>,
+    /// Folders the user explicitly trusted at the startup folder-access gate.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub trusted_folders: Vec<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub model_reasoning_effort: Option<String>,
     /// Assumed context window (tokens) used by the TUI context-left meter.
@@ -662,6 +665,39 @@ mod tests {
             "hooks dropped:\n{raw}"
         );
 
+        std::fs::remove_dir_all(&dir).ok();
+        std::env::remove_var("LAUDACODE_CONFIG_DIR");
+    }
+
+    #[test]
+    fn a_granted_folder_is_remembered_and_does_not_ask_again() {
+        // A save rewrites the whole file, so a missing Config field would
+        // silently clear the user's saved folder-trust decisions.
+        let _g = env_lock();
+        let dir = std::env::temp_dir().join(format!("lc-trust-config-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        std::env::set_var("LAUDACODE_CONFIG_DIR", &dir);
+
+        let folder = std::env::temp_dir().join(format!("lc-trusted-{}", std::process::id()));
+        let other = std::env::temp_dir().join(format!("lc-untrusted-{}", std::process::id()));
+        std::fs::create_dir_all(&folder).unwrap();
+        std::fs::create_dir_all(&other).unwrap();
+
+        let mut cfg = Config::default();
+        crate::trust::grant(&mut cfg, &folder).unwrap();
+        let back = Config::load().unwrap();
+        assert_eq!(back.trusted_folders.len(), 1);
+        assert!(
+            !crate::trust::needs_prompt(&back, &folder),
+            "a re-run in a trusted folder must not ask again"
+        );
+        assert!(
+            crate::trust::needs_prompt(&back, &other),
+            "trust is per-folder, not a blanket permission"
+        );
+
+        std::fs::remove_dir_all(&folder).ok();
+        std::fs::remove_dir_all(&other).ok();
         std::fs::remove_dir_all(&dir).ok();
         std::env::remove_var("LAUDACODE_CONFIG_DIR");
     }

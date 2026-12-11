@@ -1,6 +1,6 @@
 [package]
 name = "laudacode"
-version = "0.13.3"
+version = "0.13.4"
 edition = "2021"
 rust-version = "1.75"
 authors = ["Anon4You"]
@@ -28,7 +28,7 @@ toml = "0.8"
 rustyline = { version = "14", default-features = false, features = ["with-file-history"] }
 crossterm = "0.28"
 dirs = "5"
-ratatui = { version = "0.28", default-features = false, features = ["crossterm"] }
+ratatui = { version = "0.28", default-features = false, features = ["crossterm", "unstable-rendered-line-info"] }
 unicode-width = "0.1"
 regex = { version = "1", default-features = false, features = ["std", "perf", "unicode"] }
 

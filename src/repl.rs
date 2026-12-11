@@ -348,6 +348,13 @@ pub enum WorkerEvent {
     /// Worker started/stopped processing a command.
     Busy(bool),
     Info(String),
+    /// Read-only diagnostics shown in the scrollable dialog instead of
+    /// dumping a wall of text into the transcript.
+    Dialog {
+        title: &'static str,
+        subtitle: &'static str,
+        body: String,
+    },
     Error(String),
     /// Conversation was replaced (resume) — TUI must clear its transcript
     /// and replay the restored messages under the new session identity.
@@ -490,8 +497,8 @@ pub enum ProviderMenu {
 }
 
 /// Extra entry shown at the top of every model picker — catalogs lag behind
-/// reality (hidden/experimental models like `stealth/ox-alpha` work by id
-/// long before they appear in /models), so typing an id must always win.
+/// reality (hidden or experimental models work by id long before they appear
+/// in /models), so typing an id must always win.
 pub const MANUAL_MODEL_ITEM: &str = "(+ type a model name instead)";
 
 /// Upper bound on catalog rows. OpenRouter already returns ~475 models, and
@@ -1192,12 +1199,13 @@ Create an AGENTS.md file for THIS project in this directory. First explore: read
                 if let Some(e) = app.agent.lsp_error.clone() {
                     let _ = ev_tx.send(WorkerEvent::Error(format!("[lsp_servers] ignored: {e}")));
                 } else if app.agent.lsp.is_empty() {
-                    let _ = ev_tx.send(WorkerEvent::Info(
-                        "No language servers configured. Add one under \
-                         [lsp_servers.<name>] in config.toml, e.g. rust-analyzer \
-                         or clangd from Termux."
+                    let _ = ev_tx.send(WorkerEvent::Dialog {
+                        title: "Language servers",
+                        subtitle: "No servers configured",
+                        body: "Add one under [lsp_servers.<name>] in config.toml, \
+                               e.g. rust-analyzer or clangd from Termux."
                             .to_string(),
-                    ));
+                    });
                 } else {
                     let mut txt = String::new();
                     for s in &app.agent.lsp.servers {
@@ -1213,30 +1221,46 @@ Create an AGENTS.md file for THIS project in this directory. First explore: read
                             exts.join(", ")
                         ));
                     }
-                    let _ = ev_tx.send(WorkerEvent::Info(txt));
+                    let _ = ev_tx.send(WorkerEvent::Dialog {
+                        title: "Language servers",
+                        subtitle: "Status and handled file types",
+                        body: txt,
+                    });
                 }
             }
             WorkerCmd::Mcp => {
                 if app.agent.mcp.is_empty() {
-                    let _ = ev_tx.send(WorkerEvent::Info(
-                        "No MCP servers configured. Add one under \
-                         [mcp_servers.<name>] in config.toml."
-                            .to_string(),
-                    ));
+                    let _ = ev_tx.send(WorkerEvent::Dialog {
+                        title: "MCP servers",
+                        subtitle: "No servers configured",
+                        body: "Add one under [mcp_servers.<name>] in config.toml.".to_string(),
+                    });
                 } else {
                     let mut txt = String::new();
                     for s in &app.agent.mcp.servers {
                         let state = match &s.last_error {
                             Some(e) => format!("failed — {e}"),
-                            None => format!("{} tool(s)", s.tools.len()),
+                            None if s.resources.is_empty() => format!("{} tool(s)", s.tools.len()),
+                            None => format!(
+                                "{} tool(s) · {} resource(s)",
+                                s.tools.len(),
+                                s.resources.len()
+                            ),
                         };
                         let plan = if s.spec.plan { " · plan" } else { "" };
                         txt.push_str(&format!("  {:<16} {state}{plan}\n", s.name));
                         for t in &s.tools {
                             txt.push_str(&format!("      {}\n", t.qualified));
                         }
+                        for r in &s.resources {
+                            txt.push_str(&format!("      {}\n", r.uri));
+                        }
                     }
-                    let _ = ev_tx.send(WorkerEvent::Info(txt));
+                    let _ = ev_tx.send(WorkerEvent::Dialog {
+                        title: "MCP servers",
+                        subtitle: "Status, tools, and resources",
+                        body: txt,
+                    });
                 }
             }
             WorkerCmd::Status => {
@@ -1362,7 +1386,11 @@ Create an AGENTS.md file for THIS project in this directory. First explore: read
                     app.cwd.display(),
                     Config::toml_path().display(),
                 );
-                let _ = ev_tx.send(WorkerEvent::Info(lines));
+                let _ = ev_tx.send(WorkerEvent::Dialog {
+                    title: "Status",
+                    subtitle: "Provider, session, and budget state",
+                    body: lines,
+                });
             }
             WorkerCmd::CheckUpdate => {
                 let _ = ev_tx.send(WorkerEvent::Busy(true));
@@ -1370,7 +1398,7 @@ Create an AGENTS.md file for THIS project in this directory. First explore: read
                 let _ = ev_tx.send(WorkerEvent::Busy(false));
             }
             WorkerCmd::Doctor => {
-                let mut out = String::from("doctor:\n");
+                let mut out = String::new();
                 for (k, v) in crate::doctor::env_rows() {
                     out.push_str(&format!("  {k:<10} {v}\n"));
                 }
@@ -1409,7 +1437,11 @@ Create an AGENTS.md file for THIS project in this directory. First explore: read
                 };
                 out.push_str(&format!("  mcp        {mcp}\n  lsp        {lsp}\n"));
                 out.push_str("  note       provider not probed (that would spend tokens)");
-                let _ = ev_tx.send(WorkerEvent::Info(out));
+                let _ = ev_tx.send(WorkerEvent::Dialog {
+                    title: "Doctor",
+                    subtitle: "Environment diagnostics for bug reports",
+                    body: out,
+                });
             }
             WorkerCmd::Usage => {
                 let a = &app.agent;
@@ -1417,7 +1449,7 @@ Create an AGENTS.md file for THIS project in this directory. First explore: read
                 let rates = crate::budget::rate_for(&a.model, &a.pricing);
                 let cost = a.session_cost();
                 let mut out = format!(
-                    "usage (this session):\n  tokens   : {:.1}k prompt + {:.1}k completion\n  cost     : ~${cost:.4} ({} @ ${}/1M in, ${}/1M out)\n",
+                    "  tokens   : {:.1}k prompt + {:.1}k completion\n  cost     : ~${cost:.4} ({} @ ${}/1M in, ${}/1M out)\n",
                     tp as f64 / 1000.0,
                     tc as f64 / 1000.0,
                     a.model,
@@ -1445,7 +1477,11 @@ Create an AGENTS.md file for THIS project in this directory. First explore: read
                     a.ctx_window,
                     crate::budget::compact_threshold(a.ctx_window)
                 ));
-                let _ = ev_tx.send(WorkerEvent::Info(out));
+                let _ = ev_tx.send(WorkerEvent::Dialog {
+                    title: "Usage",
+                    subtitle: "Tokens and estimated cost for this session",
+                    body: out,
+                });
             }
             WorkerCmd::Archive(target) => match target {
                 None => {
@@ -1494,7 +1530,7 @@ Create an AGENTS.md file for THIS project in this directory. First explore: read
                 let _ = ev_tx.send(WorkerEvent::Busy(true));
                 let out = rt.block_on(tools::run_shell(
                     "git --no-pager diff --stat HEAD 2>&1 | tail -15; \
-                     echo; git --no-pager diff -U1 HEAD 2>&1 | head -c 2500",
+                     echo; git --no-pager diff -U1 HEAD 2>&1 | head -c 60000",
                     &app.cwd,
                 ));
                 match out {
@@ -2288,6 +2324,41 @@ impl App {
         // PLAN rules (the agent's default is Suggest, the widget's was Build).
         tui.mode = tui_mode_of(self.agent.mode);
         tui.set_usage(0, self.ctx_window);
+        // Security gate before replay, @-file discovery, MCP/LSP startup or
+        // any model request: home/system/non-project folders ask once.
+        if crate::trust::needs_prompt(&self.config, &self.cwd) {
+            let path = self.cwd.clone();
+            let mut answer = None;
+            tui.open_trust_prompt(path.clone());
+            tuiapp::run_tui(&mut tui, "· folder trust".into(), |_tui, action| {
+                match action {
+                    KeyAction::TrustFolder(yes) => {
+                        answer = Some(yes);
+                        false
+                    }
+                    KeyAction::Quit => {
+                        answer = Some(false);
+                        false
+                    }
+                    _ => true,
+                }
+            })?;
+            if answer != Some(true) {
+                bail!(
+                    "folder access not granted for {} — exiting",
+                    path.display()
+                );
+            }
+            match crate::trust::grant(&mut self.config, &path) {
+                Ok(()) => tui.push(Entry::Info(format!(
+                    "folder trusted — {}",
+                    path.display()
+                ))),
+                Err(e) => tui.push(Entry::Info(format!(
+                    "folder trusted for this session, but could not save: {e:#}"
+                ))),
+            }
+        }
         // Replay any restored conversation (from --resume / --continue-last)
         // so the transcript shows earlier work from the first frame.
         for e in std::mem::take(&mut self.pending_transcript) {
@@ -2451,6 +2522,8 @@ impl App {
                 KeyAction::Approve(answer) => {
                     let _ = ui_approve.send(answer);
                 }
+                // Trust is answered before the worker exists.
+                KeyAction::TrustFolder(_) => {}
                 KeyAction::ApproveAlways => {
                     // "Always allow": approve now + flip to FULL AUTO.
                     tui.mode = tuiapp::Mode::FullAuto;
@@ -2476,7 +2549,7 @@ impl App {
                             // Hidden/new model not in the catalog — type it.
                             tui.open_input_modal(tuiapp::InputModal::new(
                                 "Model id",
-                                "Type the exact model id (e.g. stealth/ox-alpha) and press Enter.",
+                                "Type the exact model id (e.g. gpt-4o-mini) and press Enter.",
                                 false,
                             ));
                             tui.set_status("enter model id");
@@ -2668,7 +2741,7 @@ impl App {
                                 // Hidden/new model not in the catalog — type it.
                                 tui.open_input_modal(tuiapp::InputModal::new(
                                     format!("Model id — {name}"),
-                                    "Catalogs lag behind: type the exact model id (e.g. stealth/ox-alpha) and press Enter.",
+                                    "Catalogs lag behind: type the exact model id (e.g. gpt-4o-mini) and press Enter.",
                                     false,
                                 ));
                                 tui.set_status("enter model id");
@@ -2731,7 +2804,7 @@ impl App {
                                 // Hidden/new model — type the exact id.
                                 tui.open_input_modal(tuiapp::InputModal::new(
                                     format!("Model id — {provider}"),
-                                    "Type the exact model id (e.g. stealth/ox-alpha) and press Enter.",
+                                    "Type the exact model id (e.g. gpt-4o-mini) and press Enter.",
                                     false,
                                 ));
                                 tui.set_status("enter model id");
@@ -3129,6 +3202,14 @@ impl App {
 
     /// One-shot non-interactive task (exec mode). `images` are data URIs.
     pub async fn run_once(mut self, task: &str, images: &[String]) -> Result<()> {
+        // No terminal to ask in, so an untrusted risky folder is refused
+        // rather than silently granting the agent access.
+        if crate::trust::needs_prompt(&self.config, &self.cwd) {
+            bail!(
+                "folder access not granted for {} — run `laudacode` there once and choose \"Trust and continue\"",
+                self.cwd.display()
+            );
+        }
         // `exec` never goes through the worker thread, so this is the only
         // place MCP can connect. Without it the configured servers would be
         // silently absent from the toolset in one-shot mode.
@@ -3176,6 +3257,7 @@ fn apply_worker_event(tui: &mut Tui, ev: WorkerEvent) {
             tui.push(Entry::ToolResult { name, ok, preview });
         }
         WorkerEvent::Ev(AgentEvent::ToolEdit { name, files }) => {
+            // Rendered inline, colored: the transcript stays the main view.
             tui.push(Entry::ToolDiff { name, files });
         }
         WorkerEvent::Ev(AgentEvent::Usage(u)) => {
@@ -3205,7 +3287,20 @@ fn apply_worker_event(tui: &mut Tui, ev: WorkerEvent) {
                 tui.clear_status();
             }
         }
-        WorkerEvent::Info(s) => tui.push(Entry::Info(s)),
+        WorkerEvent::Info(s) => {
+            // `/diff` opens the scrollable viewer instead of dumping a wall of
+            // uncolored patch text into the transcript.
+            if let Some(text) = s.strip_prefix("git diff:\n") {
+                tui.open_diff_text("git diff", text);
+            } else {
+                tui.push(Entry::Info(s));
+            }
+        }
+        WorkerEvent::Dialog {
+            title,
+            subtitle,
+            body,
+        } => tui.open_info(title, subtitle, body),
         WorkerEvent::Error(s) => tui.push(Entry::Error(s)),
         WorkerEvent::Reload {
             text,
@@ -3214,6 +3309,7 @@ fn apply_worker_event(tui: &mut Tui, ev: WorkerEvent) {
             session_name,
         } => {
             let count = entries.len();
+            tui.close_diff();
             tui.entries.clear();
             for e in entries {
                 tui.push(e);
@@ -3749,6 +3845,21 @@ fn handle_slash(tui: &mut Tui, cmd: &Sender<WorkerCmd>, line: &str) -> bool {
             tui.set_status("gathering status");
             let _ = cmd.send(WorkerCmd::Status);
         }
+        "copy" => {
+            let text = tui.entries.iter().rev().find_map(|e| match e {
+                Entry::Assistant(t) if !t.trim().is_empty() => Some(t.clone()),
+                _ => None,
+            });
+            match text {
+                None => tui.push(Entry::Error("nothing to copy yet".into())),
+                Some(t) => match crate::clipboard::copy(&t) {
+                    Ok(backend) => {
+                        tui.set_status(format!("copied {} chars via {backend}", t.chars().count()))
+                    }
+                    Err(e) => tui.push(Entry::Error(format!("/copy failed: {e:#}"))),
+                },
+            }
+        }
         "sidebar" => {
             let action = arg.first().map(|s| s.to_ascii_lowercase());
             match action.as_deref() {
@@ -3782,6 +3893,9 @@ fn handle_slash(tui: &mut Tui, cmd: &Sender<WorkerCmd>, line: &str) -> bool {
         }
         "doctor" => {
             let _ = cmd.send(WorkerCmd::Doctor);
+        }
+        "debug" => {
+            tui.open_debug();
         }
         "usage" => {
             let _ = cmd.send(WorkerCmd::Usage);
@@ -5003,6 +5117,7 @@ mod tests {
             "undo",
             "update",
             "doctor",
+            "debug",
             "usage",
             "archive",
             "banner",
@@ -5168,10 +5283,10 @@ mod tests {
     #[test]
     fn provider_rows_still_route_on_the_name() {
         let (name, rest) =
-            parse_preset_label("openrouter · stealth/ox-alpha · https://openrouter.ai/api/v1")
+            parse_preset_label("openrouter · openai/gpt-4o-mini · https://openrouter.ai/api/v1")
                 .expect("provider row must parse");
         assert_eq!(name, "openrouter");
-        assert!(rest.contains("stealth/ox-alpha") && rest.contains("openrouter.ai"));
+        assert!(rest.contains("openai/gpt-4o-mini") && rest.contains("openrouter.ai"));
         // And the two-field form used by the edit menu is unaffected.
         assert_eq!(
             parse_preset_label("replace api key · openrouter"),
@@ -5544,6 +5659,15 @@ mod tests {
         assert_eq!(title, "help");
         assert!(rows.iter().any(|r| r.label == "/skills"), "help must list /skills");
         assert!(rows.iter().any(|r| r.label == "/update"), "help must list /update");
+        assert!(rows.iter().any(|r| r.label == "/debug"), "help must list /debug");
+    }
+
+    #[test]
+    fn debug_command_opens_a_local_dialog() {
+        let mut tui = Tui::new();
+        let (tx, rx) = std::sync::mpsc::channel();
+        assert!(handle_slash(&mut tui, &tx, "/debug"));
+        assert!(rx.try_recv().is_err(), "/debug needs no worker round trip");
     }
 
     #[test]

@@ -5,6 +5,7 @@ mod budget;
 mod catalog;
 mod child_env;
 mod cli;
+mod clipboard;
 mod config;
 mod diff;
 mod doctor;
@@ -24,6 +25,7 @@ mod skills;
 mod syntax;
 mod theme;
 mod tools;
+mod trust;
 mod tui;
 mod update;
 

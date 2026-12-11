@@ -2198,12 +2198,13 @@ mod tests {
             .await
             .expect("retries without tools");
         assert_eq!(turn.content, "plain");
-        let seen = notices.borrow();
-        assert!(
-            seen.iter().any(|n| n.contains("without tools")),
-            "{seen:?}"
-        );
-        drop(seen);
+        {
+            let seen = notices.borrow();
+            assert!(
+                seen.iter().any(|n| n.contains("without tools")),
+                "{seen:?}"
+            );
+        }
 
         let turn = c
             .stream_chat("m", &[Message::user("hi")], &[tool], |_| {}, None)

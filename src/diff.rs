@@ -224,6 +224,75 @@ pub fn unified_diff(path: &str, old: &str, new: &str, context: usize) -> FileDif
     }
 }
 
+/// Parse unified-diff text (as printed by `git diff`) into per-file diffs so
+/// the TUI renders it with the same colors as edits. Lines before the first
+/// `diff --git` header (such as `--stat` summaries) are ignored.
+pub fn parse_unified(text: &str) -> Vec<FileDiff> {
+    let mut out: Vec<FileDiff> = Vec::new();
+    let mut cur: Option<FileDiff> = None;
+    // Before the first `@@`, `+++`/`---` are file headers; inside a hunk they
+    // are content (an added line whose text starts with `++`).
+    let mut in_hunk = false;
+    for line in text.lines() {
+        if line.starts_with("diff --git ") {
+            if let Some(f) = cur.take() {
+                out.push(f);
+            }
+            cur = Some(FileDiff {
+                path: String::new(),
+                added: 0,
+                removed: 0,
+                lines: Vec::new(),
+            });
+            in_hunk = false;
+            continue;
+        }
+        let Some(f) = cur.as_mut() else { continue };
+        let kind = if !in_hunk && (line.starts_with("+++ ") || line.starts_with("--- ")) {
+            LineKind::Meta
+        } else if line.starts_with("@@") {
+            in_hunk = true;
+            LineKind::Meta
+        } else if line.starts_with('+') {
+            LineKind::Add
+        } else if line.starts_with('-') {
+            LineKind::Del
+        } else if line.starts_with(' ') {
+            LineKind::Ctx
+        } else {
+            LineKind::Meta
+        };
+        match kind {
+            LineKind::Add => f.added += 1,
+            LineKind::Del => f.removed += 1,
+            _ => {}
+        }
+        if !in_hunk {
+            if let Some(p) = line.strip_prefix("+++ b/") {
+                f.path = p.to_string();
+            } else if f.path.is_empty() {
+                if let Some(p) = line.strip_prefix("--- a/") {
+                    f.path = p.to_string();
+                }
+            }
+        }
+        f.lines.push(DiffLine {
+            kind,
+            text: line.to_string(),
+        });
+    }
+    if let Some(f) = cur {
+        out.push(f);
+    }
+    out.retain(|f| !f.lines.is_empty());
+    for (i, f) in out.iter_mut().enumerate() {
+        if f.path.is_empty() {
+            f.path = format!("diff {}", i + 1);
+        }
+    }
+    out
+}
+
 /// Classic LCS backtrace producing ordered Add/Del/Ctx ops.
 fn lcs_ops<'a>(a: &[&'a str], b: &[&'a str]) -> Vec<(LineKind, &'a str)> {
     let n = a.len();
@@ -361,6 +430,39 @@ mod tests {
             d.lines.len()
         );
         assert!(d.lines.last().unwrap().text.contains("[diff truncated]"));
+    }
+
+    #[test]
+    fn parses_git_diff_text_for_the_viewer() {
+        let text = " src/a.rs | 2 +-\n 1 file changed, 1 insertion(+), 1 deletion(-)\n\n\
+                    diff --git a/src/a.rs b/src/a.rs\n\
+                    index 111..222 100644\n\
+                    --- a/src/a.rs\n\
+                    +++ b/src/a.rs\n\
+                    @@ -1,2 +1,2 @@\n\
+                    -old\n\
+                    +new\n\
+                    +++ b/not-a-header\n\
+                     same\n";
+        let files = parse_unified(text);
+        assert_eq!(files.len(), 1);
+        assert_eq!(files[0].path, "src/a.rs");
+        assert_eq!((files[0].added, files[0].removed), (2, 1));
+        assert!(!files[0].is_empty());
+        assert_eq!(
+            files[0]
+                .lines
+                .iter()
+                .filter(|l| l.kind == LineKind::Add)
+                .count(),
+            2
+        );
+        assert!(files[0].lines.iter().any(|l| l.text == "-old"));
+        // A `+++` line inside a hunk is content, not a second file header.
+        assert!(files[0]
+            .lines
+            .iter()
+            .any(|l| l.text == "+++ b/not-a-header" && l.kind == LineKind::Add));
     }
 
     #[test]

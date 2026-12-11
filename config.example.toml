@@ -72,7 +72,7 @@ model    = "gpt-4o-mini"
 [providers.openrouter]
 base_url = "https://openrouter.ai/api/v1"
 api_key  = "sk-or-v1-xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx"
-model    = "stealth/ox-alpha"
+model    = "openai/gpt-4o-mini"
 
 [providers.openai]
 base_url = "https://api.openai.com/v1"
@@ -166,7 +166,7 @@ model      = "gpt-5"
 
 # Named bundles of provider overrides, selected with --profile:
 # [profiles.fast]
-# model = "stealth/ox-alpha"
+# model = "openai/gpt-4o-mini"
 # reasoning_effort = "low"
 
 # External tool servers (Model Context Protocol, stdio transport only).
