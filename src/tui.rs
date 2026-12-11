@@ -2465,23 +2465,24 @@ impl Tui {
         self.input.starts_with('/') && !self.input.chars().skip(1).any(char::is_whitespace)
     }
 
-    /// Built-in + custom command entries for the popup.
+    /// Built-in + custom command entries for the popup. Custom commands come
+    /// first: the popup shows six rows, and user/plugin commands buried under
+    /// forty built-ins were effectively invisible.
     pub fn slash_entries(&self) -> Vec<SlashEntry> {
-        let mut v: Vec<SlashEntry> = SLASH_COMMANDS
+        let mut v: Vec<SlashEntry> = self
+            .custom_cmds
             .iter()
-            .map(|(c, d)| SlashEntry {
-                cmd: c.to_string(),
-                desc: d.to_string(),
-                custom: None,
+            .map(|(name, desc)| SlashEntry {
+                cmd: format!("/{name}"),
+                desc: desc.clone(),
+                custom: Some(name.clone()),
             })
             .collect();
-        for cc in &self.custom_cmds {
-            v.push(SlashEntry {
-                cmd: format!("/{}", cc.0),
-                desc: cc.1.clone(),
-                custom: Some(cc.0.clone()),
-            });
-        }
+        v.extend(SLASH_COMMANDS.iter().map(|(c, d)| SlashEntry {
+            cmd: c.to_string(),
+            desc: d.to_string(),
+            custom: None,
+        }));
         v
     }
 
@@ -2494,7 +2495,7 @@ impl Tui {
         self.slash_entries()
             .iter()
             .enumerate()
-            .filter(|(_, e)| q.is_empty() || e.cmd.starts_with(&q))
+            .filter(|(_, e)| q.is_empty() || e.cmd.to_lowercase().starts_with(&q))
             .map(|(i, _)| i)
             .collect()
     }
@@ -6256,6 +6257,24 @@ mod tests {
             ));
             assert!(t.input.is_empty());
         }
+    }
+
+    #[test]
+    fn custom_commands_lead_the_popup_and_match_any_case() {
+        let mut t = Tui::new();
+        t.set_custom_cmds(vec![("Ponytail".into(), "review style".into())]);
+        // Plugin/custom commands must be visible before the six-row popup
+        // window runs out of space.
+        assert_eq!(t.slash_entries()[0].cmd, "/Ponytail");
+        t.input = "/pony".into();
+        let matches = t.slash_matches();
+        assert_eq!(matches.len(), 1);
+        assert_eq!(t.slash_entries()[matches[0]].cmd, "/Ponytail");
+        t.input = "/MODEL".into();
+        assert!(t
+            .slash_matches()
+            .iter()
+            .any(|&i| t.slash_entries()[i].cmd == "/model"));
     }
 
     #[test]

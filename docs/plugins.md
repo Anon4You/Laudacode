@@ -49,11 +49,13 @@ my-plugin/
 Without the `laudacode` field, `skills/` and `commands/` at the package root
 are used. A manifest cannot point outside its own package (symlinks included).
 
-- Plugin skills appear in `/skills` immediately after installation.
-- Plugin commands (`/<name>.md`) are read at startup, so restart Laudacode to
-  pick up newly installed commands. The skill descriptions injected into the
-  system prompt also refresh on the next launch. Project commands still
-  override plugin and global commands with the same name.
+- Plugin skills appear in `/skills` immediately after installation; restart
+  Laudacode to add their descriptions to the system prompt.
+- Plugin commands are loaded at startup and refreshed immediately when you
+  install or remove a plugin from the TUI. The `/` popup lists custom and
+  plugin commands first, and names match case-insensitively (`/Deploy` and
+  `/deploy` are the same command). Project commands still override plugin and
+  global commands with the same name.
 - Only direct dependencies are registered; packages pulled in transitively
   cannot inject skills or commands.
 

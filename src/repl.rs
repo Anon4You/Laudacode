@@ -356,6 +356,9 @@ pub enum WorkerEvent {
         body: String,
     },
     Error(String),
+    /// Replace the current session's custom commands after a plugin install
+    /// or removal, so `/` sees them without a restart.
+    CommandsChanged(Vec<CustomCmd>),
     /// Conversation was replaced (resume) — TUI must clear its transcript
     /// and replay the restored messages under the new session identity.
     Reload {
@@ -1216,12 +1219,17 @@ Create an AGENTS.md file for THIS project in this directory. First explore: read
                                 "\nthis package ships no skills/ or commands/ — it adds nothing",
                             );
                         }
-                        if p.count_skills() > 0 || p.count_commands() > 0 {
+                        if p.count_skills() > 0 {
                             msg.push_str(
-                                "\nrestart Laudacode to load them into the system prompt and slash commands",
+                                "\nits skills are in /skills now; restart Laudacode to add their descriptions to the system prompt",
                             );
                         }
                         let _ = ev_tx.send(WorkerEvent::Info(msg));
+                        // Commands are already shown in `/`; refresh instead
+                        // of making the user restart the TUI.
+                        let _ = ev_tx.send(WorkerEvent::CommandsChanged(load_custom_commands(
+                            &app.cwd,
+                        )));
                     }
                     Err(e) => {
                         let _ =
@@ -1264,8 +1272,9 @@ Create an AGENTS.md file for THIS project in this directory. First explore: read
                 let _ = ev_tx.send(WorkerEvent::Busy(true));
                 match crate::plugins::remove(&name) {
                     Ok(()) => {
-                        let _ = ev_tx.send(WorkerEvent::Info(format!(
-                            "removed {name} — restart Laudacode to drop it from the system prompt"
+                        let _ = ev_tx.send(WorkerEvent::Info(format!("removed {name}")));
+                        let _ = ev_tx.send(WorkerEvent::CommandsChanged(load_custom_commands(
+                            &app.cwd,
                         )));
                     }
                     Err(e) => {
@@ -2308,6 +2317,19 @@ pub fn load_custom_commands(cwd: &std::path::Path) -> Vec<CustomCmd> {
     out
 }
 
+/// Push loaded commands into the TUI's completion and template maps.
+fn apply_custom_commands(tui: &mut Tui, cmds: &[CustomCmd]) {
+    tui.custom_templates = cmds
+        .iter()
+        .map(|c| (c.name.clone(), c.template.clone()))
+        .collect();
+    tui.set_custom_cmds(
+        cmds.iter()
+            .map(|c| (c.name.clone(), c.description.clone()))
+            .collect(),
+    );
+}
+
 /// Render a command template:
 /// - `$ARGUMENTS` → all args; `$1..$9` → positional args
 /// - `` !`cmd` `` → shell output (runs in cwd)
@@ -2511,16 +2533,7 @@ impl App {
                 "custom commands loaded:\n{listing}\n\nargs: $ARGUMENTS/$1 · @file inlines a file · !`cmd` injects output"
             )));
         }
-        tui.custom_templates = custom_cmds
-            .iter()
-            .map(|c| (c.name.clone(), c.template.clone()))
-            .collect();
-        tui.set_custom_cmds(
-            custom_cmds
-                .iter()
-                .map(|c| (c.name.clone(), c.description.clone()))
-                .collect(),
-        );
+        apply_custom_commands(&mut tui, &custom_cmds);
         let config_note = if self.active.sources.get("api_key").map(String::as_str)
             == Some("environment")
         {
@@ -2934,7 +2947,14 @@ impl App {
                 }
                 KeyAction::Submit(text) => {
                     if text.starts_with('/') {
-                        if !handle_slash(tui, &ui_cmd, &text) {
+                        // Custom and plugin commands share the leading slash;
+                        // they must be expanded before the built-in dispatch
+                        // or every `/name` custom command is "unknown".
+                        if let Some(rendered) = expand_custom_command(tui, &text, &project_cwd) {
+                            tui.push(Entry::User(text.clone()));
+                            tui.set_status("thinking");
+                            let _ = ui_cmd.send(WorkerCmd::Submit(rendered));
+                        } else if !handle_slash(tui, &ui_cmd, &text) {
                             let _ = ui_approve.send(false); // unblock pending approval
                             let _ = ui_cmd.send(WorkerCmd::Quit);
                             return false;
@@ -3411,6 +3431,7 @@ fn apply_worker_event(tui: &mut Tui, ev: WorkerEvent) {
             subtitle,
             body,
         } => tui.open_info(title, subtitle, body),
+        WorkerEvent::CommandsChanged(cmds) => apply_custom_commands(tui, &cmds),
         WorkerEvent::Error(s) => tui.push(Entry::Error(s)),
         WorkerEvent::Reload {
             text,
@@ -3555,11 +3576,15 @@ fn expand_custom_command(tui: &Tui, text: &str, cwd: &std::path::Path) -> Option
 }
 
 /// Find a user-defined command by bare name in the TUI's loaded lists.
+/// Matches case-insensitively so `/Deploy` and `/deploy` run the same file.
 fn custom_lookup(tui: &Tui, name: &str) -> Option<CustomCmd> {
-    let (_, description) = tui.custom_cmds.iter().find(|(n, _)| n == name)?;
-    let template = tui.custom_templates.get(name)?.clone();
+    let (real, description) = tui
+        .custom_cmds
+        .iter()
+        .find(|(n, _)| n.eq_ignore_ascii_case(name))?;
+    let template = tui.custom_templates.get(real)?.clone();
     Some(CustomCmd {
-        name: name.to_string(),
+        name: real.clone(),
         description: description.clone(),
         template,
     })
@@ -5807,6 +5832,45 @@ mod tests {
         assert!(rows.iter().any(|r| r.label == "/skills"), "help must list /skills");
         assert!(rows.iter().any(|r| r.label == "/update"), "help must list /update");
         assert!(rows.iter().any(|r| r.label == "/debug"), "help must list /debug");
+    }
+
+    #[test]
+    fn custom_commands_run_case_insensitively() {
+        let mut tui = Tui::new();
+        tui.set_custom_cmds(vec![("Hello".into(), "greet".into())]);
+        tui.custom_templates
+            .insert("Hello".into(), "Say $ARGUMENTS".into());
+        let cwd = std::path::Path::new(".");
+        assert_eq!(
+            expand_custom_command(&tui, "/hello world", cwd).as_deref(),
+            Some("Say world")
+        );
+        assert_eq!(
+            expand_custom_command(&tui, "/HELLO Bob", cwd).as_deref(),
+            Some("Say Bob")
+        );
+        assert!(expand_custom_command(&tui, "/help", cwd).is_none());
+    }
+
+    #[test]
+    fn commands_changed_event_refreshes_without_restart() {
+        let mut tui = Tui::new();
+        apply_worker_event(
+            &mut tui,
+            WorkerEvent::CommandsChanged(vec![CustomCmd {
+                name: "Ponytail".into(),
+                description: "review style".into(),
+                template: "Use ponytail".into(),
+            }]),
+        );
+        assert_eq!(
+            tui.custom_cmds,
+            vec![("Ponytail".to_string(), "review style".to_string())]
+        );
+        assert_eq!(
+            tui.custom_templates.get("Ponytail").map(String::as_str),
+            Some("Use ponytail")
+        );
     }
 
     #[test]

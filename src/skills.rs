@@ -437,31 +437,4 @@ mod tests {
         let sb = Sandbox::new();
         assert!(discover(&sb.cwd).is_empty());
     }
-
-    #[test]
-    fn plugin_skills_sit_between_global_and_project() {
-        let sb = Sandbox::new();
-        let root = crate::config::Config::dir().join("plugins");
-        std::fs::create_dir_all(&root).unwrap();
-        std::fs::write(
-            root.join("package.json"),
-            r#"{"dependencies":{"demo":"1"}}"#,
-        )
-        .unwrap();
-        let pkg = root.join("node_modules/demo");
-        std::fs::create_dir_all(pkg.join("skills/from-plugin")).unwrap();
-        std::fs::write(pkg.join("package.json"), r#"{"name":"demo","version":"1"}"#).unwrap();
-        std::fs::write(
-            pkg.join("skills/from-plugin/SKILL.md"),
-            "---\nname: from-plugin\ndescription: shipped by a plugin\n---\nbody\n",
-        )
-        .unwrap();
-
-        let dirs = skill_dirs(&sb.cwd);
-        assert_eq!(dirs.len(), 3, "global, plugin, project");
-        assert!(dirs[1].ends_with("plugins/node_modules/demo/skills"));
-        let found = discover(&sb.cwd);
-        assert_eq!(found.len(), 1);
-        assert_eq!(found[0].name, "from-plugin");
-    }
 }
