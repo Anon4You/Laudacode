@@ -1,30 +1,33 @@
 # Installation
 
-Laudacode ships as a single Rust binary. Prebuilt release binaries are available
-for Termux and Linux; macOS builds from source.
-
-## One-line installer
-
-```sh
-curl -fsSL https://raw.githubusercontent.com/Anon4You/Laudacode/main/install.sh | sh
-```
-
-The installer resolves the latest GitHub release and prefers a checksum-verified
-prebuilt binary. If no matching asset exists it builds from source. On Termux it
-installs into `$PREFIX/bin` without `sudo`; on macOS it builds from source.
-
-Requirements: `curl` and `tar`. The source fallback also needs Rust:
-
-```sh
-pkg install curl tar rust    # Termux
-```
-
-Pin a specific release with `LAUDACODE_VERSION=vX.Y.Z`.
+Laudacode ships as a single Rust binary built for **Termux on Android**.
+Prebuilt binaries are available for Termux and Linux; macOS builds from source.
 
 ## Termux / Android
 
+### TermuxVoid (recommended)
+
 ```sh
-pkg update && pkg install rust git -y
+pkg install laudacode
+```
+
+Laudacode is packaged in the [TermuxVoid repository](https://termuxvoid.github.io).
+
+### One-line installer
+
+```sh
+pkg install curl tar
+curl -fsSL https://raw.githubusercontent.com/Anon4You/Laudacode/main/install.sh | sh
+```
+
+The installer resolves the latest GitHub release, verifies checksums, and
+installs into `$PREFIX/bin` without `sudo`. Pin a specific release with
+`LAUDACODE_VERSION=vX.Y.Z`.
+
+### Build from source
+
+```sh
+pkg install rust git -y
 git clone https://github.com/Anon4You/Laudacode.git
 cd Laudacode
 cargo build --release
@@ -38,6 +41,18 @@ CARGO_PROFILE_RELEASE_LTO=off cargo build --release
 ```
 
 ## Linux / macOS
+
+### One-line installer
+
+```sh
+curl -fsSL https://raw.githubusercontent.com/Anon4You/Laudacode/main/install.sh | sh
+```
+
+Requirements are `curl` and `tar`. Linux uses a prebuilt x86_64 or aarch64
+binary (static musl preferred, glibc as fallback); macOS builds from source and
+therefore needs Rust 1.75 or newer.
+
+### Cargo
 
 ```sh
 cargo install --locked --git https://github.com/Anon4You/Laudacode
@@ -58,4 +73,8 @@ laudacode --version
 ## Update
 
 Run `/update` inside the TUI to check GitHub releases and install a newer
-binary, or re-run the one-line installer.
+binary, re-run the one-line installer, or upgrade the package:
+
+```sh
+pkg upgrade laudacode    # TermuxVoid
+```
