@@ -186,12 +186,12 @@ pub(crate) fn split_frontmatter(
             continue;
         };
         let key = k.trim().to_lowercase();
-        let val = v.trim();
+        let val = unquote(v.trim());
         // `key: >` / `key: >-` / `key: |+` → the value is the indented block
         // that follows, not the marker.
         let folded = val.starts_with('>');
         if !(folded || val.starts_with('|')) {
-            map.insert(key, val.to_string());
+            map.insert(key, val);
             continue;
         }
         // Continuation lines are blank or indented past the key's own column.
@@ -216,12 +216,22 @@ pub(crate) fn split_frontmatter(
         // A marker with no block body is a mistake, not an empty description:
         // fall back to the marker-free body line rather than showing ">" .
         if joined.is_empty() {
-            map.insert(key, val.to_string());
+            map.insert(key, val);
         } else {
             map.insert(key, joined);
         }
     }
     (map, body.trim_start().to_string())
+}
+
+/// Frontmatter values are YAML-ish: `description: "quoted"` must not show
+/// its quotes in a picker or popup.
+fn unquote(s: &str) -> String {
+    let b = s.as_bytes();
+    if b.len() >= 2 && (b[0] == b'"' || b[0] == b'\'') && b[b.len() - 1] == b[0] {
+        return s[1..s.len() - 1].to_string();
+    }
+    s.to_string()
 }
 
 /// Clip `s` to `max` characters on a word boundary, marking the cut with an
@@ -381,6 +391,23 @@ mod tests {
             "Quick-reference card for all modes. One-shot display, not a persistent mode."
         );
         assert!(body.starts_with("# Ponytail"), "body was {body:?}");
+    }
+
+    /// Published command files quote the description; the popup must not
+    /// show the quote characters.
+    #[test]
+    fn quoted_scalar_descriptions_lose_their_quotes() {
+        for (val, want) in [
+            (r#""Harvest shortcut: comments into a ledger""#, "Harvest shortcut: comments into a ledger"),
+            ("'single quoted'", "single quoted"),
+            ("plain: value", "plain: value"),
+        ] {
+            let raw = format!("---\ndescription: {val}\n---\nbody\n");
+            let (fm, _) = split_frontmatter(&raw);
+            assert_eq!(fm.get("description").unwrap(), want);
+        }
+        let (fm, _) = split_frontmatter("---\ndescription: \"unbalanced\n---\n");
+        assert_eq!(fm.get("description").unwrap(), "\"unbalanced");
     }
 
     /// A literal `|` scalar keeps its newlines, and a single-line value

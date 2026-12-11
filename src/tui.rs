@@ -4107,6 +4107,14 @@ impl Tui {
         let start = sel.saturating_sub(visible / 2).min(matches.len() - visible);
         let theme = crate::theme::get();
         let sel_style = selection_style();
+        // Longest name plus a two-space gutter, so a long `/ponytail-review`
+        // never runs into its description.
+        let name_w = entries
+            .iter()
+            .map(|e| e.cmd.len())
+            .max()
+            .unwrap_or(0)
+            .clamp(8, 28);
         let items: Vec<ListItem> = matches[start..start + visible]
             .iter()
             .map(|&i| {
@@ -4128,7 +4136,7 @@ impl Tui {
                         },
                     ),
                     Span::styled(
-                        format!("{:<14}", cmd),
+                        format!("{cmd:<name_w$}  "),
                         if selected {
                             sel_style
                         } else {

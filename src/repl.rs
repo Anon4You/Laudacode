@@ -2523,16 +2523,6 @@ impl App {
         }
         // User-defined /commands from .laudacode/commands + global dir.
         let custom_cmds = load_custom_commands(&self.cwd);
-        if !custom_cmds.is_empty() {
-            let listing = custom_cmds
-                .iter()
-                .map(|c| format!("  /{:<14} {}", c.name, c.description))
-                .collect::<Vec<_>>()
-                .join("\n");
-            tui.push(Entry::Info(format!(
-                "custom commands loaded:\n{listing}\n\nargs: $ARGUMENTS/$1 · @file inlines a file · !`cmd` injects output"
-            )));
-        }
         apply_custom_commands(&mut tui, &custom_cmds);
         let config_note = if self.active.sources.get("api_key").map(String::as_str)
             == Some("environment")
