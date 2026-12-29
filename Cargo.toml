@@ -47,8 +47,8 @@ tree-sitter-toml-ng = "0.7"
 tree-sitter-yaml = "0.7"
 
 [profile.release]
-opt-level = 3
-lto = "thin"
+opt-level = "z"
+lto = "fat"
 codegen-units = 1
 strip = true
 panic = "abort"
