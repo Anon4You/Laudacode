@@ -1820,7 +1820,7 @@ Create an AGENTS.md file for THIS project in this directory. First explore: read
                 }
             },
             WorkerCmd::ResumeSession(id) => {
-                // Picker items are "id · name · date · preview" — id is first.
+                // Picker rows lead with the name; find the id by shape.
                 let real_id = session_id_from_row(&id);
                 match resume_session(&mut app, &real_id) {
                     Ok((msg, entries)) => {
@@ -2680,13 +2680,10 @@ impl App {
                             let _ = ui_cmd.send(WorkerCmd::SetModel(model.to_string()));
                         }
                     } else if let Some(resume_id) = sel.strip_prefix("resume:") {
-                        let real = resume_id
-                            .split(" · ")
-                            .next()
-                            .unwrap_or(resume_id)
-                            .to_string();
+                        // Pass the whole row; the worker extracts the id by
+                        // shape because rows lead with the session name.
                         tui.set_status("restoring session");
-                        let _ = ui_cmd.send(WorkerCmd::ResumeSession(real));
+                        let _ = ui_cmd.send(WorkerCmd::ResumeSession(resume_id.to_string()));
                     } else if let Some(skill) = sel.strip_prefix("skills:") {
                         apply_skill_selection(tui, skill);
                     } else if let Some(row) = sel.strip_prefix("help:") {
