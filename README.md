@@ -4,14 +4,13 @@
 
 **A tiny, fast AI coding agent for Termux on Android.**
 
-Built Android-first in Rust. One ~7 MB binary, no Node.js runtime, no OpenSSL —
-and it runs on Linux and macOS too.
+Built Android-first in Rust. One small, fast binary, no Node.js runtime, no
+OpenSSL — and it runs on Linux and macOS too.
 
 [![CI](https://img.shields.io/github/actions/workflow/status/Anon4You/Laudacode/ci.yml?branch=main&style=flat-square&label=CI)](https://github.com/Anon4You/Laudacode/actions/workflows/ci.yml)
 [![Release](https://img.shields.io/github/v/release/Anon4You/Laudacode?style=flat-square&label=release)](https://github.com/Anon4You/Laudacode/releases)
 [![License](https://img.shields.io/github/license/Anon4You/Laudacode?style=flat-square&label=license)](LICENSE)
 [![Rust](https://img.shields.io/badge/rust-1.75%2B-dea584?style=flat-square&logo=rust&logoColor=white)](https://www.rust-lang.org)
-[![Size](https://img.shields.io/badge/binary-~7%20MB-8b5cf6?style=flat-square)](docs/installation.md)
 [![Platforms](https://img.shields.io/badge/platform-Android%2FTermux%20%7C%20Linux%20%7C%20macOS-3ddc84?style=flat-square&logo=android&logoColor=white)](docs/installation.md)
 
 <details>
@@ -34,8 +33,8 @@ It plans multi-step work, reads and edits files, runs commands, searches code,
 queries language servers, and shows every change as a reviewable diff — all from
 a phone-sized TUI.
 
-It is one ~7 MB Rust binary: no Node.js runtime, no Electron, no OpenSSL, no
-bundled toolchain. It starts fast, stays lightweight, and runs the same on
+It is one small, fast Rust binary: no Node.js runtime, no Electron, no OpenSSL,
+no bundled toolchain. It starts fast, stays lightweight, and runs the same on
 Linux, macOS, and other Unix-like systems.
 
 ## Highlights
@@ -44,8 +43,8 @@ Linux, macOS, and other Unix-like systems.
 
 - Android-first: designed and tested for Termux, with touch scrolling, adaptive
   layouts, and no desktop-only dependencies.
-- A single ~7 MB Rust binary — no Node.js runtime, no bundled toolchain, no
-  OpenSSL.
+- A single small, fast Rust binary — no Node.js runtime, no bundled toolchain,
+  no OpenSSL.
 - Fast native startup and low overhead, even on a phone.
 - Also builds and runs on Linux, macOS, and other Unix-like systems.
 
