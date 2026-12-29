@@ -4747,18 +4747,30 @@ impl Tui {
             _ => {}
         }
 
-        // Finger-drag scrolling: track the row under the pressed button and
-        // scroll by the vertical delta while it stays down. Termux reports a
-        // finger drag as Down + Moved, so watch for both.
+        // Drag-to-scroll: right-button drag everywhere (a desktop stand-in
+        // for two-finger scrolling), plus left drag only on Android where a
+        // finger swipe arrives as a left-button drag. Plain pointer motion
+        // and desktop single-finger/left drags must never scroll.
         match me.kind {
             MouseEventKind::Down(MouseButton::Left) => {
+                if cfg!(target_os = "android") {
+                    self.last_mouse_row = Some(me.row);
+                }
+                self.picker_dragged = false;
+                self.diff_dragged = false;
+                self.info_dragged = false;
+                return None;
+            }
+            MouseEventKind::Down(MouseButton::Right) => {
                 self.last_mouse_row = Some(me.row);
                 self.picker_dragged = false;
                 self.diff_dragged = false;
                 self.info_dragged = false;
                 return None;
             }
-            MouseEventKind::Moved => {
+            MouseEventKind::Drag(_) | MouseEventKind::Moved => {
+                // Only scroll while a drag-scroll button actually started one;
+                // bare hover/pointing keeps `last_mouse_row` None.
                 if let Some(prev_row) = self.last_mouse_row.replace(me.row) {
                     let delta = me.row as isize - prev_row as isize;
                     if delta != 0 {
@@ -4802,6 +4814,7 @@ impl Tui {
             MouseEventKind::Up(_) => {
                 self.last_mouse_row = None;
                 self.picker_dragged = false;
+                self.diff_dragged = false;
                 self.info_dragged = false;
                 return None;
             }
@@ -5122,9 +5135,9 @@ pub fn enter_tui() -> std::io::Result<()> {
     // Bracketed paste makes terminals deliver multi-line clipboard content as
     // ONE paste event instead of a stream of Enter presses — without it,
     // pasting anything multi-line instantly submitted the composer.
-    // Mouse capture makes touch/swipe gestures arrive as wheel events so
-    // fingers scroll the transcript while physical ↑/↓ stay on history
-    // (crucial on Termux, where swipes are otherwise sent as arrow keys).
+    // Mouse capture makes two-finger/wheel scrolls arrive as wheel events
+    // (and right-button drags as motion) so the transcript scrolls while
+    // physical ↑/↓ stay on history.
     crossterm::execute!(
         stdout,
         EnterAlternateScreen,
@@ -5574,8 +5587,9 @@ mod tests {
         use ratatui::Terminal;
         let mut t = Tui::new();
         t.set_sidebar_mode(SidebarMode::Shown);
+        let cwd = std::env::temp_dir().join("proj");
         t.dash
-            .set_session("abc-123", "model-x", "openrouter", "/tmp/proj", 3);
+            .set_session("abc-123", "model-x", "openrouter", &cwd.display().to_string(), 3);
         for (w, h) in [(40, 20), (20, 10), (12, 6)] {
             let backend = TestBackend::new(w, h);
             let mut terminal = Terminal::new(backend).unwrap();
@@ -5729,14 +5743,14 @@ mod tests {
         t.on_mouse(mouse(MouseEventKind::ScrollUp, 10, 10));
         assert_eq!(t.picker.as_ref().unwrap().selected, 1);
 
-        t.on_mouse(mouse(MouseEventKind::Down(MouseButton::Left), 10, 10));
+        t.on_mouse(mouse(MouseEventKind::Down(MouseButton::Right), 10, 10));
         t.on_mouse(mouse(MouseEventKind::Moved, 10, 12));
         assert_eq!(
             t.picker.as_ref().unwrap().selected,
             4,
-            "touch drag must scroll by its row delta"
+            "right-button drag must scroll by its row delta"
         );
-        let action = t.on_mouse(mouse(MouseEventKind::Up(MouseButton::Left), 10, 12));
+        let action = t.on_mouse(mouse(MouseEventKind::Up(MouseButton::Right), 10, 12));
         assert!(action.is_none(), "a drag must not select the row it ends on");
         assert!(t.picker.is_some(), "the picker stays open after scrolling");
     }
@@ -6113,15 +6127,28 @@ mod tests {
     #[test]
     fn drag_scrolls_transcript_and_tap_clears_it() {
         let mut t = Tui::new();
-        // Press at row 10, drag up to row 7 → scrolls up 3 lines.
+        // Plain pointing never scrolls.
+        t.on_mouse(mouse(MouseEventKind::Moved, 0, 4));
+        assert_eq!(t.scroll, 0, "bare pointer motion must not scroll");
+        // Desktop single-finger/left drag does not scroll either.
         t.on_mouse(mouse(MouseEventKind::Down(MouseButton::Left), 0, 10));
+        t.on_mouse(mouse(MouseEventKind::Moved, 0, 7));
+        t.on_mouse(mouse(MouseEventKind::Up(MouseButton::Left), 0, 7));
+        assert_eq!(
+            t.scroll,
+            if cfg!(target_os = "android") { 3 } else { 0 },
+            "left drag scrolls only on Android touch"
+        );
+        t.scroll = 0;
+        // Right-button drag stands in for two-finger scroll on desktop.
+        t.on_mouse(mouse(MouseEventKind::Down(MouseButton::Right), 0, 10));
         t.on_mouse(mouse(MouseEventKind::Moved, 0, 7));
         assert_eq!(t.scroll, 3);
         // Dragging back down scrolls toward the live tail.
         t.on_mouse(mouse(MouseEventKind::Moved, 0, 10));
         assert_eq!(t.scroll, 0);
         // Releasing ends the drag; a later stray Moved must not scroll.
-        t.on_mouse(mouse(MouseEventKind::Up(MouseButton::Left), 0, 10));
+        t.on_mouse(mouse(MouseEventKind::Up(MouseButton::Right), 0, 10));
         t.on_mouse(mouse(MouseEventKind::Moved, 0, 4));
         assert_eq!(t.scroll, 0, "no drag active after release");
     }
@@ -6772,7 +6799,8 @@ mod tests {
     fn trust_prompt_answers_y_and_n_and_blocks_other_keys() {
         let key = |code| KeyEvent::new(code, KeyModifiers::NONE);
         let mut t = Tui::new();
-        t.open_trust_prompt(PathBuf::from("/tmp/untrusted"));
+        let untrusted = std::env::temp_dir().join("untrusted");
+        t.open_trust_prompt(untrusted.clone());
         assert!(matches!(t.on_key(key(KeyCode::Char('x'))), Action::None));
         assert!(t.pending_trust.is_some(), "other keys must not dismiss it");
         assert!(matches!(
@@ -6781,7 +6809,7 @@ mod tests {
         ));
         assert!(t.pending_trust.is_none());
 
-        t.open_trust_prompt(PathBuf::from("/tmp/untrusted"));
+        t.open_trust_prompt(untrusted);
         assert!(matches!(
             t.on_key(key(KeyCode::Char('y'))),
             Action::TrustFolder(true)
@@ -7103,9 +7131,10 @@ mod tests {
     #[test]
     fn cwd_basename_handles_trailing_slash_and_root() {
         let mut t = Tui::new();
-        t.dash.cwd = "/data/data/com.termux/files/home/Laudacode".into();
+        let base = std::env::temp_dir();
+        t.dash.cwd = base.join("home").join("Laudacode").display().to_string();
         assert_eq!(t.cwd_basename(), "Laudacode");
-        t.dash.cwd = "/home/user/project/".into();
+        t.dash.cwd = format!("{}/project/", base.join("home").display());
         assert_eq!(t.cwd_basename(), "project");
         t.dash.cwd = "/".into();
         assert_eq!(t.cwd_basename(), "/");
@@ -7146,8 +7175,9 @@ mod tests {
         use ratatui::backend::TestBackend;
         use ratatui::Terminal;
         let mut t = Tui::new();
+        let cwd = std::env::temp_dir().join("proj").display().to_string();
         t.dash
-            .set_session("abcdef0123456", "model-x", "openrouter", "/tmp/proj", 3);
+            .set_session("abcdef0123456", "model-x", "openrouter", &cwd, 3);
         t.entries.push(Entry::ToolResult {
             name: "read_file".into(),
             ok: true,
@@ -7332,9 +7362,7 @@ rejects the handshake."
             (
                 "folder trust",
                 Box::new(|t: &mut Tui| {
-                    t.open_trust_prompt(std::path::PathBuf::from(
-                        "/data/data/com.termux/files/home",
-                    ));
+                    t.open_trust_prompt(std::env::temp_dir().join("home"));
                 }),
             ),
             (
@@ -7361,13 +7389,14 @@ rejects the handshake."
                 }),
             ),
         ];
+        let dump_cwd = std::env::temp_dir().join("Laudacode").display().to_string();
         for (name, setup) in scenarios {
             let mut t = Tui::new();
             t.dash.set_session(
                 "a1b2c3d4e5f6g",
                 "openai/gpt-4o-mini",
                 "openrouter",
-                "/home/u/Laudacode",
+                &dump_cwd,
                 4,
             );
             t.dash.record_usage(12_400, 3_100);

@@ -65,11 +65,13 @@ Termux:API; desktop clipboard tools are used as a fallback.
 - `Ctrl+O` expands recent tool output.
 - Edits render colored diffs in the transcript. `/diff` opens a scrollable
   viewer, unified by default: `s` shows old/new side by side, `u` returns to
-  unified, and `↑`/`↓`/`PgUp`/`PgDn`/`Home`/`End`, the wheel, or a drag scroll.
-  `Esc` closes the viewer.
+  unified, and `↑`/`↓`/`PgUp`/`PgDn`/`Home`/`End`, the wheel, right-button
+  drag (or touch swipe on Android) scroll. `Esc` closes the viewer.
 - `Esc` interrupts the agent.
 - `Ctrl+B` toggles the banner.
-- Swipe or use the wheel to scroll.
+- Scroll with two fingers or the mouse wheel; on desktop hold the right button
+  and drag to scroll. Plain pointer movement does not scroll. On Android, touch
+  swipe and left-button drag scroll.
 - Tap picker rows to select them, and tap inside the composer to place the
   caret.
 

@@ -113,6 +113,8 @@ pub struct Agent {
     pub(crate) limits: crate::config::Limits,
     /// Per-model price overrides from `[pricing]`, used to cost the session.
     pub(crate) pricing: crate::config::Pricing,
+    /// Opt-in shell sandbox from `[sandbox]`.
+    pub(crate) sandbox: crate::config::Sandbox,
     /// Assumed context window driving the auto-compact threshold.
     pub(crate) ctx_window: u64,
     /// Optional structured run log (`[logging]`).
@@ -127,6 +129,17 @@ pub struct Agent {
     pub lsp: crate::lsp::Lsp,
     /// Why `[lsp_servers]` was rejected, if it was.
     pub lsp_error: Option<String>,
+    /// Background sub-agent jobs started by async_delegate.
+    jobs: Vec<crate::agents::AsyncJob>,
+}
+
+impl Drop for Agent {
+    fn drop(&mut self) {
+        for job in &self.jobs {
+            job.cancel
+                .store(true, std::sync::atomic::Ordering::Relaxed);
+        }
+    }
 }
 
 /// Log a config problem that was deliberately swallowed. Kept tiny so the
@@ -211,6 +224,7 @@ impl Agent {
             hooks: config.hooks.clone(),
             limits: config.limits.clone(),
             pricing: config.pricing.clone(),
+            sandbox: config.sandbox.clone(),
             ctx_window: if ctx_window == 0 {
                 DEFAULT_CTX_WINDOW
             } else {
@@ -218,6 +232,30 @@ impl Agent {
             },
             logger: crate::logging::Logger::from_config(&config.logging),
             last_touched: Vec::new(),
+            jobs: Vec::new(),
+        }
+    }
+
+    /// Charge completed background jobs' token usage to the parent once.
+    /// Called before every LLM round so the next budget check sees real spend.
+    fn sync_job_usage(&mut self) {
+        let mut add = (0u64, 0u64);
+        for job in &mut self.jobs {
+            let Some(result) = job.result_clone() else {
+                continue;
+            };
+            let delta = (
+                result.usage.0.saturating_sub(job.usage_applied.0),
+                result.usage.1.saturating_sub(job.usage_applied.1),
+            );
+            if delta != (0, 0) {
+                add.0 = add.0.saturating_add(delta.0);
+                add.1 = add.1.saturating_add(delta.1);
+                job.usage_applied = result.usage;
+            }
+        }
+        if add != (0, 0) {
+            self.add_usage(add.0, add.1);
         }
     }
 
@@ -436,6 +474,7 @@ impl Agent {
     fn build_system_prompt(cwd: &std::path::Path, config: &crate::config::Config) -> String {
         let overview = tools::project_overview(cwd);
         let agents_md = load_agents_md(cwd);
+        let project_memory = load_project_memory(cwd);
         let skills = crate::skills::prompt_block(&crate::skills::discover(cwd));
         let termux = std::env::var("TERMUX_VERSION").is_ok();
         // Tell the model when edits are auto-verified, so it doesn't re-run
@@ -472,6 +511,7 @@ paths or URLs — if an action is blocked, adapt instead of retrying identically
 
 {overview}
 {agents_md}
+{project_memory}
 {skills}{capabilities}{hooks_note}
 
 Working rules:
@@ -493,6 +533,7 @@ Working rules:
             date = chrono_today(),
             overview = overview,
             agents_md = agents_md,
+            project_memory = project_memory,
             skills = skills,
             capabilities = Self::capabilities_block(),
             hooks_note = hooks_note,
@@ -595,6 +636,9 @@ Working rules:
         defs.push(crate::agents::delegate_tool_def(
             self.mode == ApprovalMode::Suggest,
         ));
+        defs.extend(crate::agents::async_delegate_tool_defs(
+            self.mode == ApprovalMode::Suggest,
+        ));
         // Third-party tools. In Plan mode only servers that explicitly opt in
         // are offered — we cannot know what an unknown tool does, and Plan mode
         // promises the user that nothing mutates.
@@ -639,6 +683,7 @@ Working rules:
         let client = self.client.clone();
         let model = self.model.clone();
         let permissions = self.permissions.clone();
+        let sandbox = self.sandbox.clone();
         let budget = crate::agents::BudgetGuard::new(
             &self.limits,
             &self.model,
@@ -656,6 +701,7 @@ Working rules:
             let model = model.clone();
             let cwd = cwd.clone();
             let permissions = permissions.clone();
+            let sandbox = sandbox.clone();
             let budget = budget.clone();
             async move {
                 crate::agents::run_sub_agent(
@@ -664,6 +710,7 @@ Working rules:
                     &cwd,
                     mode,
                     &permissions,
+                    &sandbox,
                     &name,
                     &task,
                     sink,
@@ -696,7 +743,30 @@ Working rules:
         for r in results {
             sub.0 = sub.0.saturating_add(r.usage.0);
             sub.1 = sub.1.saturating_add(r.usage.1);
-            reports.push(r.report);
+            let files: Vec<String> = r
+                .changed_files
+                .iter()
+                .map(|p| {
+                    p.strip_prefix(&self.cwd)
+                        .unwrap_or(p)
+                        .display()
+                        .to_string()
+                })
+                .collect();
+            let changed = if files.is_empty() {
+                "none".to_string()
+            } else {
+                files.join(", ")
+            };
+            reports.push(format!(
+                "=== agent: {} | status: {} | tokens: {} in / {} out | changed_files: {} ===\n{}",
+                r.agent,
+                if r.ok { "success" } else { "error" },
+                r.usage.0,
+                r.usage.1,
+                changed,
+                r.report
+            ));
             for m in r.mutations {
                 if !touched.contains(&m.path) {
                     touched.push(m.path.clone());
@@ -719,6 +789,227 @@ Working rules:
             }
         }
         report
+    }
+
+    /// Start one or more background specialist jobs and return their ids.
+    async fn execute_async_delegate(&mut self, arguments: &str) -> String {
+        let tasks = match crate::agents::parse_delegate_args(arguments) {
+            Ok(t) => t,
+            Err(e) => return format!("Error parsing async_delegate call: {e:#}"),
+        };
+        if self.mode == ApprovalMode::Suggest {
+            for (name, _) in &tasks {
+                let ro = crate::agents::find_role(name)
+                    .map(|r| r.read_only)
+                    .unwrap_or(false);
+                if !ro {
+                    return format!(
+                        "Blocked: '{name}' can mutate files — switch to BUILD to delegate it."
+                    );
+                }
+            }
+        }
+        // shortcut: background jobs run outside the parent's synchronous
+        // budget guard; reject them under a token/cost ceiling until a shared
+        // parent/job budget is wired up.
+        let budget = crate::agents::BudgetGuard::new(
+            &self.limits,
+            &self.model,
+            &self.pricing,
+            self.tot_usage.0,
+            self.tot_usage.1,
+        );
+        if budget.has_ceiling() {
+            return "Background async_delegate is disabled while [limits] \
+                    max_tokens/max_cost_usd is configured — use synchronous delegate \
+                    so the shared budget guard can stop the fan-out."
+                .to_string();
+        }
+        let active = self.jobs.iter().filter(|j| !j.is_finished()).count();
+        if active + tasks.len() > 4 {
+            return format!(
+                "Too many active background sub-agents ({active} running, {} requested; max 4). \
+                 Poll or cancel one with poll_subagent/cancel_subagent first.",
+                tasks.len()
+            );
+        }
+        let mut lines = Vec::new();
+        for (name, task) in tasks {
+            let job = crate::agents::spawn_async_job(
+                self.client.clone(),
+                self.model.clone(),
+                self.cwd.clone(),
+                self.mode,
+                self.permissions.clone(),
+                self.sandbox.clone(),
+                name.clone(),
+                task.clone(),
+                budget.clone(),
+            );
+            let task_preview: String = task.lines().next().unwrap_or("").chars().take(80).collect();
+            lines.push(format!("{} — {name}: {task_preview}", job.id));
+            self.jobs.push(job);
+        }
+        format!(
+            "Started {} background sub-agent job(s):\n{}\n\
+             Use poll_subagent(job_id) for status/output and cancel_subagent(job_id) to stop. \
+             Background jobs cannot show approval prompts — actions needing approval are declined.",
+            lines.len(),
+            lines.join("\n")
+        )
+    }
+
+    /// Poll one background job, reconciling usage/undo/hooks once on completion.
+    async fn execute_poll_subagent(&mut self, arguments: &str) -> String {
+        let id = match crate::agents::parse_job_id(arguments, "poll_subagent") {
+            Ok(id) => id,
+            Err(e) => return format!("Error parsing poll_subagent call: {e:#}"),
+        };
+        let Some(idx) = self.jobs.iter().position(|j| j.id == id) else {
+            let known: Vec<&str> = self.jobs.iter().map(|j| j.id.as_str()).collect();
+            return format!(
+                "Unknown sub-agent job '{id}'. Known jobs: {}",
+                if known.is_empty() {
+                    "(none)".to_string()
+                } else {
+                    known.join(", ")
+                }
+            );
+        };
+        let status = self.jobs[idx].status();
+        let cancelling = self.jobs[idx].cancelling;
+        let agent = self.jobs[idx].agent.clone();
+        let task_preview: String = self.jobs[idx]
+            .task
+            .lines()
+            .next()
+            .unwrap_or("")
+            .chars()
+            .take(120)
+            .collect();
+        let log = self.jobs[idx].log_snapshot();
+        let result = self.jobs[idx].result_clone();
+        let mut out = format!(
+            "{} | agent: {agent} | task: {task_preview}\n",
+            if cancelling && status == crate::agents::JobStatus::Running {
+                "cancelling"
+            } else {
+                status.label()
+            }
+        );
+        if let Some(r) = result {
+            // Charge any usage not yet seen by sync_job_usage.
+            let delta = (
+                r.usage.0.saturating_sub(self.jobs[idx].usage_applied.0),
+                r.usage.1.saturating_sub(self.jobs[idx].usage_applied.1),
+            );
+            if delta != (0, 0) {
+                self.add_usage(delta.0, delta.1);
+            }
+            self.jobs[idx].usage_applied = r.usage;
+            let already = self.jobs[idx].result_applied;
+            let mut touched: Vec<PathBuf> = Vec::new();
+            let mut extra = String::new();
+            if !already {
+                self.jobs[idx].result_applied = true;
+                let mutations = r
+                    .mutations
+                    .iter()
+                    .map(|m| (m.path.clone(), m.before.clone()))
+                    .collect();
+                self.record_snapshots(mutations);
+                for p in &r.changed_files {
+                    if !touched.contains(p) {
+                        touched.push(p.clone());
+                    }
+                }
+                for p in &touched {
+                    if !self.last_touched.contains(p) {
+                        self.last_touched.push(p.clone());
+                    }
+                }
+                if !touched.is_empty() {
+                    if !self.hooks.post_edit.is_empty() {
+                        let files: Vec<String> =
+                            touched.iter().map(|p| p.display().to_string()).collect();
+                        extra.push_str(&self.run_post_edit_hooks(&files).await);
+                    }
+                    if !self.lsp.is_empty() {
+                        extra.push_str(&self.post_edit_diagnostics(&touched).await);
+                    }
+                }
+            }
+            let files: Vec<String> = r
+                .changed_files
+                .iter()
+                .map(|p| {
+                    p.strip_prefix(&self.cwd)
+                        .unwrap_or(p)
+                        .display()
+                        .to_string()
+                })
+                .collect();
+            out.push_str(&format!(
+                "tokens: {} in / {} out (applied: {})\nchanged_files: {}\n",
+                r.usage.0,
+                r.usage.1,
+                delta.0 + delta.1,
+                if files.is_empty() {
+                    "none".to_string()
+                } else {
+                    files.join(", ")
+                }
+            ));
+            if !r.report.trim().is_empty() {
+                out.push_str("\n=== report ===\n");
+                out.push_str(&r.report);
+                out.push('\n');
+            }
+            if !extra.trim().is_empty() {
+                out.push_str(&extra);
+                if !extra.ends_with('\n') {
+                    out.push('\n');
+                }
+            }
+        } else if status == crate::agents::JobStatus::Running {
+            out.push_str("(still running — poll again)\n");
+        } else {
+            out.push_str("(job ended without a result)\n");
+        }
+        if !log.trim().is_empty() {
+            out.push_str("\n=== activity ===\n");
+            out.push_str(&log);
+        }
+        crate::tools::truncate(out.trim_end())
+    }
+
+    fn execute_cancel_subagent(&mut self, arguments: &str) -> String {
+        let id = match crate::agents::parse_job_id(arguments, "cancel_subagent") {
+            Ok(id) => id,
+            Err(e) => return format!("Error parsing cancel_subagent call: {e:#}"),
+        };
+        let Some(job) = self.jobs.iter_mut().find(|j| j.id == id) else {
+            let known: Vec<&str> = self.jobs.iter().map(|j| j.id.as_str()).collect();
+            return format!(
+                "Unknown sub-agent job '{id}'. Known jobs: {}",
+                if known.is_empty() {
+                    "(none)".to_string()
+                } else {
+                    known.join(", ")
+                }
+            );
+        };
+        let status = job.status();
+        if status != crate::agents::JobStatus::Running {
+            return format!("Background job {id} is already {}.", status.label());
+        }
+        job.cancel
+            .store(true, std::sync::atomic::Ordering::Relaxed);
+        job.cancelling = true;
+        format!(
+            "Cancellation requested for background job {id}. \
+             Poll with poll_subagent to confirm it stopped."
+        )
     }
 
     /// Run one full agent turn: user input -> (tool calls)* -> final answer.
@@ -751,13 +1042,16 @@ Working rules:
         let mut recent_calls: Vec<(String, String)> = Vec::new();
 
         for _round in 0..MAX_TOOL_ROUNDS {
+            // Charge background sub-agent spend completed since the last round.
+            self.sync_job_usage();
             // Per-request (not persisted) mode note: in PLAN the write tools
             // are hidden, and without this the model flails about "missing"
             // capabilities instead of telling the user to switch modes.
             let plan_note = (self.mode == ApprovalMode::Suggest).then(|| {
                 Message::system(
                     "PLAN mode is active: only read-only tools (list_dir, read_file, \
-                     grep, glob, fetch_url, git read subcommands) are available. \
+                     grep, glob, find_symbol, outline_symbols, ast_query, semantic_search, \
+                     browser_inspect, fetch_url, git/gh_pr reads) are available. \
                      Do NOT claim tools are broken. \
                      If the task needs file edits or shell commands, answer with your \
                      plan/code and tell the user to press Tab to switch to BUILD mode.",
@@ -767,6 +1061,14 @@ Working rules:
             if let Some(n) = plan_note {
                 req_msgs.push(n);
             }
+            // Transient (not persisted): keep the model aware of how full the
+            // context window is so it can compact/delegate before hitting it.
+            let used = self
+                .last_usage
+                .map(|u| u.prompt_tokens)
+                .unwrap_or(0)
+                .max(self.estimated_prompt_tokens());
+            req_msgs.push(context_budget_note(used, self.ctx_window));
             let turn: Turn = self
                 .client
                 .stream_chat(
@@ -955,6 +1257,23 @@ Working rules:
                 let out = self
                     .execute_delegate(&tc.function.arguments, ui, cancel)
                     .await;
+                slots.push(Slot::Done(out));
+                continue;
+            }
+            // Background sub-agent tools own their own threads/runtimes and
+            // job table, so they are handled before the Action gate.
+            if tc.tool_name() == "async_delegate" {
+                let out = self.execute_async_delegate(&tc.function.arguments).await;
+                slots.push(Slot::Done(out));
+                continue;
+            }
+            if tc.tool_name() == "poll_subagent" {
+                let out = self.execute_poll_subagent(&tc.function.arguments).await;
+                slots.push(Slot::Done(out));
+                continue;
+            }
+            if tc.tool_name() == "cancel_subagent" {
+                let out = self.execute_cancel_subagent(&tc.function.arguments);
                 slots.push(Slot::Done(out));
                 continue;
             }
@@ -1629,11 +1948,24 @@ Working rules:
                     })
                 }
             }
-            tools::Action::StartProcess { command } => self
-                .processes
-                .start(command, &self.cwd)
+            tools::Action::RunCommand { command } => {
+                tools::run_shell_cancellable_with_sandbox(
+                    command,
+                    &self.cwd,
+                    cancel,
+                    &self.sandbox,
+                )
                 .await
-                .map(|id| (format!("started process #{id}: {command}"), vec![])),
+                .map(|out| (out, Vec::new()))
+            }
+            tools::Action::StartProcess { command, pty } => self
+                .processes
+                .start_with_sandbox(command, &self.cwd, *pty, &self.sandbox)
+                .await
+                .map(|id| {
+                    let kind = if *pty { "pty " } else { "" };
+                    (format!("started {kind}process #{id}: {command}"), vec![])
+                }),
             tools::Action::PollProcess { id } => {
                 self.processes.poll(*id).await.map(|s| (s, vec![]))
             }
@@ -1644,6 +1976,26 @@ Working rules:
                 .map(|s| (s, vec![])),
             tools::Action::StopProcess { id } => {
                 self.processes.stop(*id).await.map(|s| (s, vec![]))
+            }
+            tools::Action::SendSignal { id, signal } => self
+                .processes
+                .send_signal(*id, signal)
+                .await
+                .map(|s| (s, vec![])),
+            tools::Action::SemanticSearch { query, top_k } => {
+                let permissions = &self.permissions;
+                let cwd = &self.cwd;
+                let filter = |p: &Path| read_path_allowed(permissions, cwd, p);
+                crate::semantic::search(
+                    &self.client,
+                    &self.cwd,
+                    query,
+                    *top_k,
+                    Some(&filter),
+                    cancel,
+                )
+                .await
+                .map(|out| (out, Vec::new()))
             }
             _ => {
                 let filter =
@@ -1961,8 +2313,27 @@ pub(crate) fn permission_inputs(action: &tools::Action, cwd: &Path) -> Vec<(&'st
         Action::Lsp { op, .. } => vec![("read", op.clone())],
         // Key searches on the root they walk, not the search text: that is
         // the file access a read rule can meaningfully govern.
-        Action::Grep { path, .. } | Action::Glob { path, .. } => {
-            read(path.as_deref().unwrap_or("."))
+        Action::Grep { path, .. }
+        | Action::Glob { path, .. }
+        | Action::FindSymbol { path, .. } => read(path.as_deref().unwrap_or(".")),
+        Action::OutlineSymbols { file } | Action::AstQuery { file, .. } => read(file),
+        Action::SemanticSearch { .. } => read("."),
+        Action::GhPr {
+            action,
+            title,
+            head,
+            base,
+            number,
+            ..
+        } => {
+            let cmd = tools::gh_pr_command_line(
+                action,
+                title.as_deref(),
+                head.as_deref(),
+                base.as_deref(),
+                *number,
+            );
+            vec![("bash", cmd)]
         }
         Action::Git {
             subcommand,
@@ -1989,6 +2360,9 @@ pub(crate) fn permission_inputs(action: &tools::Action, cwd: &Path) -> Vec<(&'st
             out
         }
         Action::FetchUrl { url } => vec![("webfetch", url.clone())],
+        Action::BrowserScreenshot { url, .. }
+        | Action::BrowserInspect { url, .. }
+        | Action::BrowserInteract { url, .. } => vec![("webfetch", url.clone())],
         Action::WebSearch { query, .. } => vec![("webfetch", query.clone())],
         Action::WriteFile { path, .. } | Action::EditFile { path, .. } => path_inputs(cwd, path)
             .into_iter()
@@ -2008,9 +2382,15 @@ pub(crate) fn permission_inputs(action: &tools::Action, cwd: &Path) -> Vec<(&'st
             out
         }
         Action::RunCommand { command } => vec![("bash", command.clone())],
-        Action::StartProcess { command } => vec![("bash", command.clone())],
+        Action::StartProcess { command, .. } => vec![("bash", command.clone())],
         Action::WriteProcess { input, .. } => vec![("bash", input.clone())],
-        Action::PollProcess { .. } | Action::StopProcess { .. } => vec![],
+        Action::PollProcess { .. } | Action::StopProcess { .. } | Action::SendSignal { .. } => {
+            vec![]
+        }
+        Action::Memory { .. } => path_inputs(cwd, crate::memory::MEMORY_PATH)
+            .into_iter()
+            .map(|p| ("edit", p))
+            .collect(),
         Action::UpdatePlan { .. } => vec![],
     }
 }
@@ -2075,6 +2455,57 @@ fn load_agents_md(cwd: &std::path::Path) -> String {
             blocks.join("\n")
         )
     }
+}
+
+/// Load project rules (`.laudacode/rules.md`) and persistent memory
+/// (`.laudacode/memory.json`) into the system prompt.
+fn load_project_memory(cwd: &std::path::Path) -> String {
+    const CAP: usize = 8 * 1024;
+    let mut out = String::new();
+    let rules_path = cwd.join(crate::memory::RULES_PATH);
+    if let Ok(raw) = std::fs::read_to_string(&rules_path) {
+        let trimmed = raw.trim();
+        if !trimmed.is_empty() {
+            let body: String = trimmed.chars().take(CAP).collect();
+            out.push_str(&format!(
+                "Project rules (.laudacode/rules.md) — follow these carefully:\n{body}\n\n"
+            ));
+        }
+    }
+    let memory_path = cwd.join(crate::memory::MEMORY_PATH);
+    if let Ok(raw) = std::fs::read_to_string(&memory_path) {
+        if let Ok(map) =
+            serde_json::from_str::<std::collections::BTreeMap<String, String>>(&raw)
+        {
+            if !map.is_empty() {
+                let mut body = String::new();
+                for (k, v) in map {
+                    let line = format!("- {k}: {v}\n");
+                    if body.chars().count() + line.chars().count() > CAP {
+                        body.push_str("- (more entries omitted)\n");
+                        break;
+                    }
+                    body.push_str(&line);
+                }
+                out.push_str(&format!(
+                    "Project memory (.laudacode/memory.json) — facts saved across sessions:\n{body}\n"
+                ));
+            }
+        }
+    }
+    out
+}
+
+/// Short transient system note telling the model how much of its context
+/// window is currently in use.
+fn context_budget_note(used: u64, window: u64) -> Message {
+    let window = window.max(1);
+    let pct = ((used as f64 / window as f64) * 100.0).round() as u64;
+    Message::system(format!(
+        "Context telemetry: tokens_used: {used}, context_limit: {window}, \
+         usage_percentage: {pct}%. Auto-compaction runs around 75% of the window. \
+         When usage nears the limit, compact or delegate before it fills."
+    ))
 }
 
 fn chrono_today() -> String {
@@ -2820,7 +3251,7 @@ mod tests {
                 .is_some()
         );
         // Context window drives the model-aware compact threshold.
-        assert_eq!(crate::budget::compact_threshold(agent.ctx_window), 102_400);
+        assert_eq!(crate::budget::compact_threshold(agent.ctx_window), 96_000);
         // No usage yet → no cost.
         assert_eq!(agent.session_cost(), 0.0);
     }
@@ -2901,6 +3332,68 @@ mod tests {
         // May pick up global config AGENTS.md if present, but never panics.
         let _ = out;
         std::fs::remove_dir_all(&tmp).ok();
+    }
+
+    #[test]
+    fn project_rules_and_memory_load_into_prompt() {
+        let dir = std::env::temp_dir().join(format!("lc-memload-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join(".laudacode")).unwrap();
+        std::fs::write(dir.join(crate::memory::RULES_PATH), "always run cargo test\n").unwrap();
+        std::fs::write(
+            dir.join(crate::memory::MEMORY_PATH),
+            r#"{"build":"cargo build --release"}"#,
+        )
+        .unwrap();
+        let out = load_project_memory(&dir);
+        assert!(out.contains("always run cargo test"), "{out}");
+        assert!(out.contains("build: cargo build --release"), "{out}");
+
+        // Malformed memory JSON must not break the prompt or drop rules.
+        std::fs::write(dir.join(crate::memory::MEMORY_PATH), "not json").unwrap();
+        let out = load_project_memory(&dir);
+        assert!(out.contains("always run cargo test"), "{out}");
+        assert!(!out.contains("Project memory"), "{out}");
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn context_budget_note_reports_usage_and_percentage() {
+        let msg = context_budget_note(42_500, 128_000);
+        let content = msg.content.as_deref().unwrap_or("");
+        assert!(
+            content.contains("tokens_used: 42500, context_limit: 128000, usage_percentage: 33%"),
+            "{content}"
+        );
+        // Zero window must not divide by zero.
+        assert!(context_budget_note(1, 0)
+            .content
+            .as_deref()
+            .unwrap_or("")
+            .contains("context_limit: 1"));
+    }
+
+    #[test]
+    fn new_tools_gate_on_expected_permission_keys() {
+        let cwd = std::env::temp_dir().join("lc-proj");
+        let browser = tools::parse_tool_action(
+            "browser_screenshot",
+            r#"{"url":"http://localhost:3000","width":800,"height":600}"#,
+        )
+        .unwrap();
+        assert_eq!(
+            permission_inputs(&browser, &cwd),
+            vec![("webfetch", "http://localhost:3000".to_string())]
+        );
+        let sym = tools::parse_tool_action("find_symbol", r#"{"query":"main"}"#).unwrap();
+        assert!(permission_inputs(&sym, &cwd)
+            .iter()
+            .any(|(tool, input)| *tool == "read" && input == "."));
+        let mem = tools::parse_tool_action("memory", r#"{"key":"k","value":"v"}"#).unwrap();
+        assert!(permission_inputs(&mem, &cwd)
+            .iter()
+            .any(|(tool, input)| *tool == "edit" && input.ends_with("memory.json")));
+        assert!(!mem.mutates_files());
     }
 
     #[test]

@@ -14,7 +14,7 @@ approval_mode = "auto-edit"
 # model_reasoning_effort = "high"
 
 # Assumed context window in tokens. Drives the "ctx left" meter and the
-# auto-compact threshold (80% of this). Omit to use a per-model default.
+# auto-compact threshold (75% of this). Omit to use a per-model default.
 # context_window = 128000
 
 # Structured JSONL log of tool calls, token usage, hook results and budget
@@ -63,6 +63,16 @@ approval_mode = "auto-edit"
 # proxy     = "http://127.0.0.1:8080"        # http/https/socks5
 # ca_bundle = "~/.config/laudacode/corp.pem" # extra trusted roots (PEM)
 # insecure  = false                           # skip TLS verification (risky)
+
+# Opt-in shell sandbox (run_command and start_process). Requires bubblewrap
+# (`bwrap`) on Linux; on Android/Termux, macOS and Windows it refuses to run
+# instead of silently executing unsandboxed. The workspace is mounted
+# read-write, system binary directories read-only, and HOME/temp are private.
+# Network access is NOT restricted. Allow extra host paths explicitly:
+# [sandbox]
+# enabled = true
+# allow_read  = ["/opt/toolchain", "~/.cargo"]     # mounted read-only
+# allow_write = ["/var/cache/build"]               # mounted read-write
 
 [providers.tokenrouter]
 base_url = "https://api.tokenrouter.com/v1"

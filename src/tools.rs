@@ -12,17 +12,20 @@ const MAX_READ_BYTES: u64 = 200 * 1024;
 /// the working tree or any remote, so these are allowed even in Plan mode.
 const GIT_READ: &[&str] = &["status", "log", "diff", "show", "blame", "worktree"];
 
-/// Repo-mutating subcommands, local only. Deliberately no `push`, no `fetch`,
-/// no `reset`, no remote or PR operations — those stay behind `run_command`,
-/// which is permission-gated and runs the dangerous-command detector.
+/// Repo-mutating subcommands. Remote operations are included but remain
+/// write actions (hidden in Plan mode, permission-checked, and never forced:
+/// option-like operands are rejected). `reset` and history rewriting stay
+/// behind the approval-gated shell tool.
 ///
 /// `worktree` is read-only (`list`): add/remove stays behind `run_command`
 /// until the multi-session work lands, so no stranded worktrees.
-const GIT_WRITE: &[&str] = &["add", "commit", "branch", "checkout", "stash"];
+const GIT_WRITE: &[&str] = &[
+    "add", "commit", "branch", "checkout", "stash", "fetch", "pull", "push",
+];
 
-/// Writes that discard or relocate work in ways the approval prompt cannot
-/// show, so they ask even in full-auto regardless of the danger detector.
-const GIT_ALWAYS_ASK: &[&str] = &["checkout", "stash"];
+/// Writes that discard, relocate or publish work in ways the approval prompt
+/// cannot show, so they ask even in full-auto regardless of the danger detector.
+const GIT_ALWAYS_ASK: &[&str] = &["checkout", "stash", "pull", "push"];
 
 /// Every op the `lsp` tool accepts.
 pub const LSP_OPS: [&str; 5] = [
@@ -84,6 +87,8 @@ pub enum Action {
     /// Start a long-lived managed process (dev server, watcher, REPL...).
     StartProcess {
         command: String,
+        /// Allocate a pseudo-terminal (needed by interactive CLIs/TUIs).
+        pty: bool,
     },
     /// Poll a managed process: status + buffered output since spawn.
     PollProcess {
@@ -99,8 +104,36 @@ pub enum Action {
     StopProcess {
         id: u64,
     },
+    /// Deliver a signal to a managed process group.
+    SendSignal {
+        id: u64,
+        signal: String,
+    },
     FetchUrl {
         url: String,
+    },
+    /// Render an http(s) page with an installed headless browser.
+    BrowserScreenshot {
+        url: String,
+        width: u32,
+        height: u32,
+    },
+    /// Structured DOM snapshot plus console/network errors via Python Playwright.
+    BrowserInspect {
+        url: String,
+        width: u32,
+        height: u32,
+    },
+    /// Click/type/scroll one page action and return the updated snapshot.
+    BrowserInteract {
+        url: String,
+        action: String,
+        selector: Option<String>,
+        text: Option<String>,
+        x: i32,
+        y: i32,
+        width: u32,
+        height: u32,
     },
     WebSearch {
         query: String,
@@ -117,6 +150,42 @@ pub enum Action {
     Glob {
         pattern: String,
         path: Option<String>,
+    },
+    /// Declaration search across source files (tree-sitter AST when supported,
+    /// line-heuristic fallback for other languages; no LSP needed).
+    FindSymbol {
+        query: String,
+        path: Option<String>,
+    },
+    /// Tree-sitter AST outline for one file.
+    OutlineSymbols {
+        file: String,
+    },
+    /// Tree-sitter AST symbol query filtered by type and nesting depth.
+    AstQuery {
+        file: String,
+        symbol_type: Option<String>,
+        depth: Option<usize>,
+    },
+    /// Concept search across workspace files using provider embeddings with
+    /// a lexical fallback.
+    SemanticSearch {
+        query: String,
+        top_k: usize,
+    },
+    /// GitHub/GitLab pull-request operations through the `gh`/`glab` CLI.
+    GhPr {
+        action: String,
+        title: Option<String>,
+        body: Option<String>,
+        head: Option<String>,
+        base: Option<String>,
+        number: Option<u32>,
+    },
+    /// Persistent project memory entry (`.laudacode/memory.json`).
+    Memory {
+        key: String,
+        value: Option<String>,
     },
     /// Language-server query. Read-only, but needs the agent's live LSP
     /// connections, so it is executed by the agent rather than standalone.
@@ -188,6 +257,13 @@ pub fn git_command_line(
                 s.push_str(r);
             }
         }
+        // Remote ops: `rev` is an optional remote or "remote branch" spec.
+        "fetch" | "pull" | "push" => {
+            if let Some(r) = rev {
+                s.push(' ');
+                s.push_str(r);
+            }
+        }
         // Read-only list; add/remove stays behind `run_command`.
         "worktree" => {
             s.push_str(" list");
@@ -201,6 +277,41 @@ pub fn git_command_line(
                 s.push_str(&format!(" -- {p}"));
             }
         }
+    }
+    s
+}
+
+/// Human/permission renderer for `gh_pr`. Mirrors the CLI prefix and the
+/// identifying operands; the PR body stays out so permission keys stay short.
+pub fn gh_pr_command_line(
+    action: &str,
+    title: Option<&str>,
+    head: Option<&str>,
+    base: Option<&str>,
+    number: Option<u32>,
+) -> String {
+    let mut s = "gh pr".to_string();
+    match action {
+        "create" => {
+            s.push_str(" create");
+            if let Some(t) = title {
+                s.push(' ');
+                s.push_str(t);
+            }
+            if let Some(h) = head {
+                s.push_str(&format!(" --head {h}"));
+            }
+            if let Some(b) = base {
+                s.push_str(&format!(" --base {b}"));
+            }
+        }
+        "view" => {
+            s.push_str(" view");
+            if let Some(n) = number {
+                s.push_str(&format!(" {n}"));
+            }
+        }
+        _ => s.push_str(" list"),
     }
     s
 }
@@ -261,11 +372,105 @@ struct CmdArgs {
 #[derive(Deserialize)]
 struct StartProcessArgs {
     command: String,
+    #[serde(default)]
+    pty: bool,
 }
 
 #[derive(Deserialize)]
 struct ProcessIdArgs {
     id: u64,
+}
+
+#[derive(Deserialize)]
+struct SignalArgs {
+    id: u64,
+    signal: String,
+}
+
+#[derive(Deserialize)]
+struct BrowserScreenshotArgs {
+    url: String,
+    #[serde(default)]
+    width: Option<u32>,
+    #[serde(default)]
+    height: Option<u32>,
+}
+
+#[derive(Deserialize)]
+struct BrowserInspectArgs {
+    url: String,
+    #[serde(default)]
+    width: Option<u32>,
+    #[serde(default)]
+    height: Option<u32>,
+}
+
+#[derive(Deserialize)]
+struct BrowserInteractArgs {
+    url: String,
+    action: String,
+    #[serde(default)]
+    selector: Option<String>,
+    #[serde(default)]
+    text: Option<String>,
+    #[serde(default)]
+    x: Option<i32>,
+    #[serde(default)]
+    y: Option<i32>,
+    #[serde(default)]
+    width: Option<u32>,
+    #[serde(default)]
+    height: Option<u32>,
+}
+
+#[derive(Deserialize)]
+struct FindSymbolArgs {
+    query: String,
+    #[serde(default)]
+    path: Option<String>,
+}
+
+#[derive(Deserialize)]
+struct OutlineArgs {
+    file: String,
+}
+
+#[derive(Deserialize)]
+struct AstQueryArgs {
+    file: String,
+    #[serde(default)]
+    symbol_type: Option<String>,
+    #[serde(default)]
+    depth: Option<usize>,
+}
+
+#[derive(Deserialize)]
+struct SemanticSearchArgs {
+    query: String,
+    #[serde(default)]
+    top_k: Option<usize>,
+}
+
+#[derive(Deserialize)]
+struct GhPrArgs {
+    action: String,
+    #[serde(default)]
+    title: Option<String>,
+    #[serde(default)]
+    body: Option<String>,
+    #[serde(default)]
+    head: Option<String>,
+    #[serde(default)]
+    base: Option<String>,
+    #[serde(default)]
+    number: Option<u32>,
+}
+
+#[derive(Deserialize)]
+struct MemoryArgs {
+    key: String,
+    #[serde(default)]
+    value: Option<String>,
 }
 
 #[derive(Deserialize)]
@@ -397,7 +602,10 @@ pub fn parse_tool_action(name: &str, arguments: &str) -> Result<Action> {
             }
             "start_process" => {
                 let a: StartProcessArgs = serde_json::from_value(v)?;
-                Ok(Action::StartProcess { command: a.command })
+                Ok(Action::StartProcess {
+                    command: a.command,
+                    pty: a.pty,
+                })
             }
             "poll_process" => {
                 let a: ProcessIdArgs = serde_json::from_value(v)?;
@@ -423,9 +631,142 @@ pub fn parse_tool_action(name: &str, arguments: &str) -> Result<Action> {
                 let a: ProcessIdArgs = serde_json::from_value(v)?;
                 Ok(Action::StopProcess { id: a.id })
             }
+            "send_signal" => {
+                let a: SignalArgs = serde_json::from_value(v)?;
+                let signal = a.signal.trim().to_ascii_uppercase();
+                anyhow::ensure!(!signal.is_empty(), "signal is required");
+                Ok(Action::SendSignal { id: a.id, signal })
+            }
             "fetch_url" => {
                 let a: FetchArgs = serde_json::from_value(v)?;
                 Ok(Action::FetchUrl { url: a.url })
+            }
+            "browser_screenshot" => {
+                let a: BrowserScreenshotArgs = serde_json::from_value(v)?;
+                let url = a.url.trim().to_string();
+                anyhow::ensure!(!url.is_empty(), "url is required");
+                Ok(Action::BrowserScreenshot {
+                    url,
+                    width: a.width.unwrap_or(1280),
+                    height: a.height.unwrap_or(800),
+                })
+            }
+            "browser_inspect" => {
+                let a: BrowserInspectArgs = serde_json::from_value(v)?;
+                let url = a.url.trim().to_string();
+                anyhow::ensure!(!url.is_empty(), "url is required");
+                Ok(Action::BrowserInspect {
+                    url,
+                    width: a.width.unwrap_or(1280).clamp(200, 4000),
+                    height: a.height.unwrap_or(800).clamp(200, 4000),
+                })
+            }
+            "browser_action" => {
+                let a: BrowserInteractArgs = serde_json::from_value(v)?;
+                let url = a.url.trim().to_string();
+                anyhow::ensure!(!url.is_empty(), "url is required");
+                let action = a.action.trim().to_ascii_lowercase();
+                anyhow::ensure!(
+                    matches!(action.as_str(), "click" | "type" | "scroll"),
+                    "action must be click, type or scroll"
+                );
+                let selector = a
+                    .selector
+                    .map(|s| s.trim().to_string())
+                    .filter(|s| !s.is_empty());
+                if matches!(action.as_str(), "click" | "type") && selector.is_none() {
+                    bail!("browser_action '{action}' needs a selector");
+                }
+                if action == "type" && a.text.is_none() {
+                    bail!("browser_action 'type' needs text");
+                }
+                Ok(Action::BrowserInteract {
+                    url,
+                    action,
+                    selector,
+                    text: a.text,
+                    x: a.x.unwrap_or(0),
+                    y: a.y.unwrap_or(500),
+                    width: a.width.unwrap_or(1280).clamp(200, 4000),
+                    height: a.height.unwrap_or(800).clamp(200, 4000),
+                })
+            }
+            "find_symbol" => {
+                let a: FindSymbolArgs = serde_json::from_value(v)?;
+                let query = a.query.trim().to_string();
+                anyhow::ensure!(!query.is_empty(), "query is required");
+                Ok(Action::FindSymbol {
+                    query,
+                    path: a.path,
+                })
+            }
+            "outline_symbols" => {
+                let a: OutlineArgs = serde_json::from_value(v)?;
+                let file = a.file.trim().to_string();
+                anyhow::ensure!(!file.is_empty(), "file is required");
+                Ok(Action::OutlineSymbols { file })
+            }
+            "ast_query" => {
+                let a: AstQueryArgs = serde_json::from_value(v)?;
+                let file = a.file.trim().to_string();
+                anyhow::ensure!(!file.is_empty(), "file is required");
+                Ok(Action::AstQuery {
+                    file,
+                    symbol_type: a
+                        .symbol_type
+                        .map(|s| s.trim().to_string())
+                        .filter(|s| !s.is_empty()),
+                    depth: a.depth.map(|d| d.min(64)),
+                })
+            }
+            "gh_pr" => {
+                let a: GhPrArgs = serde_json::from_value(v)?;
+                let action = a.action.trim().to_ascii_lowercase();
+                anyhow::ensure!(
+                    matches!(action.as_str(), "create" | "list" | "view"),
+                    "gh_pr action must be create, list or view"
+                );
+                let clean = |s: Option<String>| {
+                    s.map(|s| s.trim().to_string()).filter(|s| !s.is_empty())
+                };
+                let title = clean(a.title);
+                if action == "create" && title.is_none() {
+                    bail!("gh_pr create needs a title");
+                }
+                let head = clean(a.head);
+                let base = clean(a.base);
+                for (label, value) in [("head", &head), ("base", &base)] {
+                    if let Some(v) = value {
+                        anyhow::ensure!(
+                            !v.starts_with('-'),
+                            "gh_pr {label} may not start with '-'"
+                        );
+                    }
+                }
+                Ok(Action::GhPr {
+                    action,
+                    title,
+                    body: clean(a.body),
+                    head,
+                    base,
+                    number: a.number,
+                })
+            }
+            "semantic_search" => {
+                let a: SemanticSearchArgs = serde_json::from_value(v)?;
+                let query = a.query.trim().to_string();
+                anyhow::ensure!(!query.is_empty(), "query is required");
+                Ok(Action::SemanticSearch {
+                    query,
+                    top_k: a.top_k.unwrap_or(6).clamp(1, 20),
+                })
+            }
+            "memory" => {
+                let a: MemoryArgs = serde_json::from_value(v)?;
+                Ok(Action::Memory {
+                    key: a.key,
+                    value: a.value,
+                })
             }
             "web_search" => {
                 let a: WebSearchArgs = serde_json::from_value(v)?;
@@ -579,7 +920,13 @@ impl Action {
                 Err(_) => "apply_patch (unparseable patch)".to_string(),
             },
             Action::RunCommand { command } => format!("$ {command}"),
-            Action::StartProcess { command } => format!("start process: $ {command}"),
+            Action::StartProcess { command, pty } => {
+                if *pty {
+                    format!("start process (pty): $ {command}")
+                } else {
+                    format!("start process: $ {command}")
+                }
+            }
             Action::PollProcess { id } => format!("poll process #{id}"),
             Action::WriteProcess { id, input, eof } => {
                 if *eof && input.is_empty() {
@@ -592,7 +939,33 @@ impl Action {
                 }
             }
             Action::StopProcess { id } => format!("stop process #{id}"),
+            Action::SendSignal { id, signal } => format!("send {signal} to process #{id}"),
             Action::FetchUrl { url } => format!("fetch {url}"),
+            Action::BrowserScreenshot { url, width, height } => {
+                format!("screenshot {url} ({width}x{height})")
+            }
+            Action::BrowserInspect { url, width, height } => {
+                format!("inspect DOM of {url} ({width}x{height})")
+            }
+            Action::BrowserInteract {
+                url,
+                action,
+                selector,
+                text,
+                x,
+                y,
+                ..
+            } => match action.as_str() {
+                "click" => format!("browser click {} on {url}", selector.as_deref().unwrap_or("")),
+                "type" => format!(
+                    "browser type into {} on {url}",
+                    selector.as_deref().unwrap_or("")
+                ),
+                _ => {
+                    let _ = text;
+                    format!("browser scroll ({x},{y}) on {url}")
+                }
+            },
             Action::WebSearch { query, .. } => format!("web search: {query}"),
             Action::Grep {
                 pattern,
@@ -617,6 +990,49 @@ impl Action {
             Action::Glob { pattern, path } => {
                 let where_ = path.as_deref().unwrap_or(".");
                 format!("glob '{pattern}' in {where_}")
+            }
+            Action::FindSymbol { query, path } => {
+                let where_ = path.as_deref().unwrap_or(".");
+                format!("find symbol '{query}' in {where_}")
+            }
+            Action::OutlineSymbols { file } => format!("outline symbols in {file}"),
+            Action::SemanticSearch { query, top_k } => {
+                format!("semantic search '{query}' (top {top_k})")
+            }
+            Action::GhPr {
+                action,
+                title,
+                head,
+                base,
+                number,
+                ..
+            } => gh_pr_command_line(
+                action,
+                title.as_deref(),
+                head.as_deref(),
+                base.as_deref(),
+                *number,
+            ),
+            Action::AstQuery {
+                file,
+                symbol_type,
+                depth,
+            } => {
+                let mut s = format!("ast query {file}");
+                if let Some(t) = symbol_type {
+                    s.push_str(&format!(" type={t}"));
+                }
+                if let Some(d) = depth {
+                    s.push_str(&format!(" depth<={d}"));
+                }
+                s
+            }
+            Action::Memory { key, value } => {
+                if value.is_some() {
+                    format!("remember '{key}' in {}", crate::memory::MEMORY_PATH)
+                } else {
+                    format!("forget '{key}' in {}", crate::memory::MEMORY_PATH)
+                }
             }
             Action::Lsp {
                 op,
@@ -667,10 +1083,21 @@ impl Action {
             | Action::ViewImage { .. }
             | Action::Grep { .. }
             | Action::Glob { .. }
+            | Action::FindSymbol { .. }
+            | Action::OutlineSymbols { .. }
+            | Action::AstQuery { .. }
+            | Action::SemanticSearch { .. }
             | Action::UpdatePlan { .. }
             | Action::FetchUrl { .. }
+            | Action::BrowserScreenshot { .. }
+            | Action::BrowserInspect { .. }
             | Action::PollProcess { .. }
             | Action::WebSearch { .. } => true,
+            // Browser actions can click/type/submit on a live page: not a
+            // workspace mutation, but not a read either.
+            Action::BrowserInteract { .. } => false,
+            // PR list/view inspect remote state; create opens a PR.
+            Action::GhPr { action, .. } => matches!(action.as_str(), "list" | "view"),
             // `git` is read-only only for its inspection subcommands; `add`,
             // `commit`, `checkout` and friends all write.
             Action::Git { subcommand, .. } => GIT_READ.contains(&subcommand.as_str()),
@@ -692,9 +1119,15 @@ impl Action {
             | Action::ReadFile { .. }
             | Action::Grep { .. }
             | Action::Glob { .. }
+            | Action::FindSymbol { .. }
+            | Action::OutlineSymbols { .. }
+            | Action::AstQuery { .. }
             | Action::FetchUrl { .. }
+            | Action::BrowserScreenshot { .. }
+            | Action::BrowserInspect { .. }
             | Action::WebSearch { .. } => true,
             Action::Git { subcommand, .. } => GIT_READ.contains(&subcommand.as_str()),
+            Action::GhPr { action, .. } => matches!(action.as_str(), "list" | "view"),
             _ => false,
         }
     }
@@ -727,18 +1160,57 @@ impl Action {
                     Danger::High
                 }
             }
-            Action::Grep { path, .. } | Action::Glob { path, .. } => {
+            Action::Grep { path, .. }
+            | Action::Glob { path, .. }
+            | Action::FindSymbol { path, .. } => {
                 if contained_in_workspace(cwd, path.as_deref().unwrap_or(".")) {
                     Danger::Safe
                 } else {
                     Danger::High
                 }
             }
+            Action::OutlineSymbols { file } | Action::AstQuery { file, .. } => {
+                if contained_in_workspace(cwd, file) {
+                    Danger::Safe
+                } else {
+                    Danger::High
+                }
+            }
             Action::FetchUrl { .. }
+            | Action::BrowserScreenshot { .. }
+            | Action::BrowserInspect { .. }
             | Action::WebSearch { .. }
+            | Action::SemanticSearch { .. }
             | Action::PollProcess { .. }
             | Action::UpdatePlan { .. }
             | Action::Lsp { .. } => Danger::Safe,
+            Action::GhPr {
+                action,
+                title,
+                head,
+                base,
+                number,
+                ..
+            } => {
+                if matches!(action.as_str(), "list" | "view") {
+                    return Danger::Safe;
+                }
+                let cmd = gh_pr_command_line(
+                    action,
+                    title.as_deref(),
+                    head.as_deref(),
+                    base.as_deref(),
+                    *number,
+                );
+                if is_dangerous_command(&cmd) {
+                    Danger::High
+                } else {
+                    Danger::Moderate
+                }
+            }
+            // A live page interaction can submit forms or trigger network
+            // side effects; ask outside FULL AUTO unless a rule allows it.
+            Action::BrowserInteract { .. } => Danger::Moderate,
             Action::Git {
                 subcommand,
                 rev,
@@ -807,7 +1279,7 @@ impl Action {
                     Danger::Moderate
                 }
             }
-            Action::StartProcess { command } => {
+            Action::StartProcess { command, .. } => {
                 if is_dangerous_command(command) {
                     Danger::High
                 } else {
@@ -816,7 +1288,10 @@ impl Action {
             }
             // Stdin may be code to an interpreter. Require explicit approval.
             Action::WriteProcess { .. } => Danger::High,
-            Action::StopProcess { .. } => Danger::Moderate,
+            Action::StopProcess { .. } | Action::SendSignal { .. } => Danger::Moderate,
+            // Always writes `<cwd>/.laudacode/memory.json`; write_in still
+            // refuses symlink escapes out of the workspace.
+            Action::Memory { .. } => Danger::Moderate,
         }
     }
 
@@ -1055,10 +1530,40 @@ impl Action {
             | Action::PollProcess { .. }
             | Action::WriteProcess { .. }
             | Action::StopProcess { .. }
-            | Action::Lsp { .. } => {
+            | Action::SendSignal { .. }
+            | Action::Lsp { .. }
+            | Action::SemanticSearch { .. } => {
                 bail!("this tool requires an owning agent")
             }
             Action::FetchUrl { url } => fetch_url(url).await,
+            Action::BrowserScreenshot { url, width, height } => {
+                crate::browser::screenshot(url, *width, *height).await
+            }
+            Action::BrowserInspect { url, width, height } => {
+                crate::browser::inspect(url, *width, *height).await
+            }
+            Action::BrowserInteract {
+                url,
+                action,
+                selector,
+                text,
+                x,
+                y,
+                width,
+                height,
+            } => {
+                crate::browser::action(
+                    url,
+                    action,
+                    selector.as_deref(),
+                    text.as_deref(),
+                    *x,
+                    *y,
+                    *width,
+                    *height,
+                )
+                .await
+            }
             Action::WebSearch { query, max_results } => web_search(query, *max_results).await,
             Action::Grep {
                 pattern,
@@ -1082,6 +1587,47 @@ impl Action {
                 let root = resolve_in(cwd, path.as_deref().unwrap_or("."))?;
                 ensure_search_root(cwd, &root)?;
                 run_glob(&root, pattern, file_filter)
+            }
+            Action::FindSymbol { query, path } => {
+                let root = resolve_in(cwd, path.as_deref().unwrap_or("."))?;
+                ensure_search_root(cwd, &root)?;
+                crate::symbols::search(cwd, &root, query, file_filter)
+            }
+            Action::OutlineSymbols { file } => {
+                let p = resolve_in(cwd, file)?;
+                ensure_search_root(cwd, &p)?;
+                crate::symbols::outline(&p)
+            }
+            Action::AstQuery {
+                file,
+                symbol_type,
+                depth,
+            } => {
+                let p = resolve_in(cwd, file)?;
+                ensure_search_root(cwd, &p)?;
+                crate::symbols::ast_query(&p, symbol_type.as_deref(), *depth)
+            }
+            Action::GhPr {
+                action,
+                title,
+                body,
+                head,
+                base,
+                number,
+            } => {
+                run_gh_pr(
+                    cwd,
+                    action,
+                    title.as_deref(),
+                    body.as_deref(),
+                    head.as_deref(),
+                    base.as_deref(),
+                    *number,
+                )
+                .await
+            }
+            Action::Memory { key, value } => {
+                crate::memory::update(cwd, key, value.as_deref())
             }
             Action::Git {
                 subcommand,
@@ -1513,7 +2059,18 @@ pub async fn run_shell_cancellable(
     cwd: &Path,
     cancel: Option<&std::sync::atomic::AtomicBool>,
 ) -> Result<String> {
-    let child = spawn_shell(cwd, command, &[])?;
+    let sandbox = crate::config::Sandbox::default();
+    run_shell_cancellable_with_sandbox(command, cwd, cancel, &sandbox).await
+}
+
+/// [`run_shell_cancellable`] with the configured `[sandbox]` policy applied.
+pub async fn run_shell_cancellable_with_sandbox(
+    command: &str,
+    cwd: &Path,
+    cancel: Option<&std::sync::atomic::AtomicBool>,
+    sandbox: &crate::config::Sandbox,
+) -> Result<String> {
+    let child = spawn_shell_with_sandbox(cwd, command, &[], sandbox)?;
     capture_child(
         child,
         cancel,
@@ -1527,19 +2084,31 @@ pub async fn run_shell_cancellable(
 /// `sh -c <command>` in `cwd`, stdin closed and both streams piped, with the
 /// child in its own process group so a kill takes the whole tree.
 fn spawn_shell(cwd: &Path, command: &str, envs: &[(&str, &str)]) -> Result<tokio::process::Child> {
-    let mut cmd = tokio::process::Command::new("sh");
-    cmd.arg("-c")
-        .arg(command)
+    let sandbox = crate::config::Sandbox::default();
+    spawn_shell_with_sandbox(cwd, command, envs, &sandbox)
+}
+
+fn spawn_shell_with_sandbox(
+    cwd: &Path,
+    command: &str,
+    envs: &[(&str, &str)],
+    sandbox: &crate::config::Sandbox,
+) -> Result<tokio::process::Child> {
+    let prepared = crate::sandbox::prepare(sandbox, cwd, command)?;
+    let mut cmd = tokio::process::Command::new(&prepared.program);
+    cmd.args(&prepared.args)
         .current_dir(cwd)
         .stdin(std::process::Stdio::null())
         .stdout(std::process::Stdio::piped())
         .stderr(std::process::Stdio::piped());
+    prepared.apply_env(&mut cmd);
     for (k, v) in envs {
         cmd.env(k, v);
     }
     #[cfg(unix)]
     cmd.process_group(0);
-    cmd.spawn().context("spawning shell (sh)")
+    cmd.spawn()
+        .with_context(|| format!("spawning sandboxed shell ({})", prepared.program))
 }
 
 /// Drain a spawned child's stdout/stderr, honouring a timeout and a
@@ -1675,14 +2244,184 @@ fn validate_git_rev(rev: &str) -> Result<()> {
     Ok(())
 }
 
+/// Remote operations accept at most `remote` or `remote branch`. Each token
+/// is validated as an operand so no `--force`/`--upload-pack=...` flag can be
+/// smuggled through `rev`, and the tokens are passed as argv (no shell).
+fn split_remote_spec(rev: Option<&str>) -> Result<Vec<&str>> {
+    let Some(r) = rev else {
+        return Ok(Vec::new());
+    };
+    let parts: Vec<&str> = r.split_whitespace().collect();
+    anyhow::ensure!(!parts.is_empty(), "git remote spec must not be empty");
+    anyhow::ensure!(
+        parts.len() <= 2,
+        "git remote spec takes at most `remote branch`"
+    );
+    for p in &parts {
+        anyhow::ensure!(
+            !p.starts_with('-'),
+            "git remote/branch may not start with '-'"
+        );
+    }
+    Ok(parts)
+}
+
+async fn git_stdout_trim(cwd: &Path, args: &[&str]) -> Option<String> {
+    let out = tokio::process::Command::new("git")
+        .args(args)
+        .current_dir(cwd)
+        .stdin(std::process::Stdio::null())
+        .output()
+        .await
+        .ok()?;
+    if !out.status.success() {
+        return None;
+    }
+    let s = String::from_utf8_lossy(&out.stdout).trim().to_string();
+    (!s.is_empty()).then_some(s)
+}
+
+async fn git_succeeds(cwd: &Path, args: &[&str]) -> bool {
+    tokio::process::Command::new("git")
+        .args(args)
+        .current_dir(cwd)
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .status()
+        .await
+        .map(|s| s.success())
+        .unwrap_or(false)
+}
+
+fn gh_pr_argv(
+    action: &str,
+    title: Option<&str>,
+    body: Option<&str>,
+    head: Option<&str>,
+    base: Option<&str>,
+    number: Option<u32>,
+    gitlab: bool,
+) -> Vec<String> {
+    let mut args: Vec<String> = Vec::new();
+    match action {
+        "create" if gitlab => {
+            args.extend(
+                ["mr", "create", "--title", title.unwrap_or(""), "--description"]
+                    .iter()
+                    .map(|s| s.to_string()),
+            );
+            args.push(body.unwrap_or("").to_string());
+            if let Some(h) = head {
+                args.push("--source-branch".into());
+                args.push(h.to_string());
+            }
+            if let Some(b) = base {
+                args.push("--target-branch".into());
+                args.push(b.to_string());
+            }
+        }
+        "create" => {
+            args.extend(
+                ["pr", "create", "--title", title.unwrap_or(""), "--body"]
+                    .iter()
+                    .map(|s| s.to_string()),
+            );
+            args.push(body.unwrap_or("").to_string());
+            if let Some(h) = head {
+                args.push("--head".into());
+                args.push(h.to_string());
+            }
+            if let Some(b) = base {
+                args.push("--base".into());
+                args.push(b.to_string());
+            }
+        }
+        "list" if gitlab => args.extend(["mr", "list"].iter().map(|s| s.to_string())),
+        "list" => {
+            args.extend(
+                ["pr", "list", "--limit", "30"]
+                    .iter()
+                    .map(|s| s.to_string()),
+            );
+        }
+        "view" if gitlab => {
+            args.extend(["mr", "view"].iter().map(|s| s.to_string()));
+            if let Some(n) = number {
+                args.push(n.to_string());
+            }
+        }
+        _ => {
+            args.extend(["pr", "view"].iter().map(|s| s.to_string()));
+            if let Some(n) = number {
+                args.push(n.to_string());
+            }
+        }
+    }
+    args
+}
+
+/// Run a PR operation through `gh` (or `glab` when `gh` is not installed).
+async fn run_gh_pr(
+    cwd: &Path,
+    action: &str,
+    title: Option<&str>,
+    body: Option<&str>,
+    head: Option<&str>,
+    base: Option<&str>,
+    number: Option<u32>,
+) -> Result<String> {
+    anyhow::ensure!(
+        matches!(action, "create" | "list" | "view"),
+        "unsupported gh_pr action '{action}'"
+    );
+    if action == "create" {
+        anyhow::ensure!(
+            title.is_some_and(|t| !t.trim().is_empty()),
+            "gh_pr create needs a title"
+        );
+    }
+    for (bin, gitlab) in [("gh", false), ("glab", true)] {
+        let args = gh_pr_argv(action, title, body, head, base, number, gitlab);
+        let mut cmd = tokio::process::Command::new(bin);
+        cmd.args(&args)
+            .current_dir(cwd)
+            .env("GH_PROMPT_DISABLED", "1")
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::piped());
+        #[cfg(unix)]
+        cmd.process_group(0);
+        match cmd.spawn() {
+            Ok(child) => {
+                return capture_child(
+                    child,
+                    None,
+                    std::time::Duration::from_secs(120),
+                    "interrupted while running PR tool",
+                    "PR tool",
+                )
+                .await;
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
+            Err(e) => return Err(e).with_context(|| format!("spawning {bin}")),
+        }
+    }
+    bail!(
+        "neither `gh` nor `glab` is installed on PATH — install GitHub CLI (gh) \
+         or GitLab CLI (glab) and authenticate it first"
+    )
+}
+
 /// Run a git subcommand against `cwd`. Arguments are passed as a real argv
 /// (never a shell string), so model-supplied paths/revs cannot inject extra
 /// shell commands; revisions are additionally checked for option injection.
-/// `path` is a repo-relative pathspec, `rev` a revision or range, and `limit`
-/// caps log output.
+/// `path` is a repo-relative pathspec, `rev` a revision or range (or an
+/// optional `remote [branch]` spec for fetch/pull/push), and `limit` caps log
+/// output.
 ///
-/// Local only: the subcommand allowlist (`GIT_READ` + `GIT_WRITE`) has no
-/// remote operation, so nothing here can reach a network remote.
+/// Remote ops are allowlisted (`fetch`/`pull`/`push`) and never accept flags,
+/// so force-push/upload-pack options cannot be expressed through this tool.
 async fn run_git(
     cwd: &Path,
     subcommand: &str,
@@ -1695,9 +2434,36 @@ async fn run_git(
         GIT_READ.contains(&subcommand) || GIT_WRITE.contains(&subcommand),
         "unsupported git subcommand '{subcommand}'"
     );
-    if let Some(r) = rev {
-        validate_git_rev(r)?;
+    let is_remote = matches!(subcommand, "fetch" | "pull" | "push");
+    let remote_parts: Vec<&str> = if is_remote {
+        split_remote_spec(rev)?
+    } else {
+        Vec::new()
+    };
+    if !is_remote {
+        if let Some(r) = rev {
+            validate_git_rev(r)?;
+        }
     }
+    // Branch collision: report the fix instead of a bare git error, and avoid
+    // creating a second branch with a confusing ref name.
+    if subcommand == "branch" {
+        if let Some(name) = rev {
+            let full = format!("refs/heads/{name}");
+            if git_succeeds(cwd, &["show-ref", "--verify", "--quiet", &full]).await {
+                return Ok(format!(
+                    "Branch '{name}' already exists — choose another name, or switch to it \
+                     with `git checkout {name}`."
+                ));
+            }
+        }
+    }
+    let current_branch =
+        if subcommand == "push" && remote_parts.len() < 2 {
+            git_stdout_trim(cwd, &["symbolic-ref", "--quiet", "--short", "HEAD"]).await
+        } else {
+            None
+        };
     let mut cmd = tokio::process::Command::new("git");
     cmd.arg(subcommand).current_dir(cwd);
     match subcommand {
@@ -1793,26 +2559,60 @@ async fn run_git(
                 cmd.arg(r);
             }
         }
+        // Remote ops: argv tokens are already validated by split_remote_spec.
+        "fetch" | "pull" | "push" => {
+            if subcommand == "pull" {
+                // Never open an editor for a merge commit message.
+                cmd.arg("--no-edit");
+            }
+            for part in &remote_parts {
+                cmd.arg(part);
+            }
+        }
         _ => unreachable!("subcommand validated above"),
     }
     cmd.stdin(std::process::Stdio::null())
         .stdout(std::process::Stdio::piped())
-        .stderr(std::process::Stdio::piped());
+        .stderr(std::process::Stdio::piped())
+        .env("GIT_TERMINAL_PROMPT", "0");
     #[cfg(unix)]
     cmd.process_group(0);
     let child = cmd
         .spawn()
         .context("spawning git — is it installed and on PATH?")?;
+    let timeout = if is_remote { 120 } else { 60 };
     let report = capture_child(
         child,
         None,
-        std::time::Duration::from_secs(60),
+        std::time::Duration::from_secs(timeout),
         "interrupted while running git",
         "git",
     )
     .await?;
     // A non-zero exit is informative (not a crash): keep it, prefixed so the
-    // model can tell "no commits yet" from a real failure.
+    // model can tell "no commits yet" from a real failure. Add an explicit
+    // upstream suggestion when plain `git push` fails for that reason.
+    if subcommand == "push" && !report.starts_with("[exit: 0]") {
+        let low = report.to_ascii_lowercase();
+        if low.contains("no upstream branch")
+            || low.contains("has no upstream branch")
+            || low.contains("set-upstream")
+        {
+            let branch = current_branch.as_deref().unwrap_or("HEAD");
+            let hint = match remote_parts.first() {
+                Some(remote) => format!(
+                    "Branch '{branch}' has no upstream configured — add the branch name, \
+                     e.g. rev: \"{remote} {branch}\" (or run `git push -u {remote} {branch}`)."
+                ),
+                None => format!(
+                    "Branch '{branch}' has no upstream configured. Push with \
+                     rev: \"origin {branch}\" (or run `git push -u origin {branch}` to set \
+                     tracking)."
+                ),
+            };
+            return Ok(format!("{report}[hint] {hint}\n"));
+        }
+    }
     Ok(report)
 }
 
@@ -2582,6 +3382,59 @@ pub fn tool_defs() -> Vec<ToolDef> {
         ToolDef {
             r#type: "function",
             function: FunctionDef {
+                name: Cow::Borrowed("browser_screenshot"),
+                description: Cow::Borrowed("Render an http(s) page headlessly and save a PNG screenshot to a temp file, returning its path. Uses Playwright CLI, Python Playwright (python -m playwright), Chromium/Chrome, or Firefox from PATH (tries each in turn); LAUDACODE_BROWSER overrides. Works with localhost dev servers. Follow with view_image on the returned path to inspect it. For DOM text, console errors or interaction use browser_inspect / browser_action."),
+                parameters: json!({
+                    "type": "object",
+                    "properties": {
+                        "url": {"type": "string", "description": "Absolute http:// or https:// URL (localhost allowed)"},
+                        "width": {"type": "integer", "description": "Viewport width in pixels (default 1280, clamped 200-4000)"},
+                        "height": {"type": "integer", "description": "Viewport height in pixels (default 800, clamped 200-4000)"}
+                    },
+                    "required": ["url"]
+                }),
+            },
+        },
+        ToolDef {
+            r#type: "function",
+            function: FunctionDef {
+                name: Cow::Borrowed("browser_inspect"),
+                description: Cow::Borrowed("Load an http(s) page headlessly with Python Playwright and return a token-efficient text DOM snapshot: title, URL, headings, forms, interactive elements (links/buttons/inputs), body excerpt, plus captured console.error/pageerror and failed HTTP/network requests. No PNG is written. Use for frontend debugging and accessibility checks."),
+                parameters: json!({
+                    "type": "object",
+                    "properties": {
+                        "url": {"type": "string", "description": "Absolute http:// or https:// URL (localhost allowed)"},
+                        "width": {"type": "integer", "description": "Viewport width in pixels (default 1280, clamped 200-4000)"},
+                        "height": {"type": "integer", "description": "Viewport height in pixels (default 800, clamped 200-4000)"}
+                    },
+                    "required": ["url"]
+                }),
+            },
+        },
+        ToolDef {
+            r#type: "function",
+            function: FunctionDef {
+                name: Cow::Borrowed("browser_action"),
+                description: Cow::Borrowed("Run one interaction on an http(s) page in a fresh headless Playwright browser: click(selector), type(selector, text) or scroll(x, y). Returns the updated DOM snapshot plus console and network errors. There is no persistent browser session between calls, so multi-step flows re-navigate each step."),
+                parameters: json!({
+                    "type": "object",
+                    "properties": {
+                        "url": {"type": "string", "description": "Absolute http:// or https:// URL"},
+                        "action": {"type": "string", "enum": ["click", "type", "scroll"], "description": "Interaction to perform"},
+                        "selector": {"type": "string", "description": "CSS selector for click/type (e.g. '#submit' or 'button[type=submit]')"},
+                        "text": {"type": "string", "description": "Text to fill into selector when action=type"},
+                        "x": {"type": "integer", "description": "Horizontal scroll delta in pixels for action=scroll (default 0)"},
+                        "y": {"type": "integer", "description": "Vertical scroll delta in pixels for action=scroll (default 500)"},
+                        "width": {"type": "integer", "description": "Viewport width in pixels (default 1280)"},
+                        "height": {"type": "integer", "description": "Viewport height in pixels (default 800)"}
+                    },
+                    "required": ["url", "action"]
+                }),
+            },
+        },
+        ToolDef {
+            r#type: "function",
+            function: FunctionDef {
                 name: Cow::Borrowed("web_search"),
                 description: Cow::Borrowed("Search the web and get a list of result titles + URLs for a query. Returns 1-10 top results (no API key needed). Use fetch_url on a result URL to read the full page."),
                 parameters: json!({
@@ -2616,17 +3469,36 @@ pub fn tool_defs() -> Vec<ToolDef> {
             r#type: "function",
             function: FunctionDef {
                 name: Cow::Borrowed("git"),
-                description: Cow::Borrowed("Inspect and commit locally. READ: status (short porcelain + branch), log (oneline history, newest first), diff (working-tree or vs a rev), show (one commit/its diff), blame (line authors for a file). WRITE: add (stage a pathspec, or everything with no path), commit (needs a message), branch (create, or list with no rev), checkout (switch rev, or restore a path), stash (push/pop/list/drop via rev). Optionally restrict with a pathspec `path` and a revision/range `rev`; cap log lines with `limit` (default 20). There is no push, fetch or reset here — use run_command for those. Not available in Plan mode for the write subcommands."),
+                description: Cow::Borrowed("Inspect, commit and collaborate. READ: status (short porcelain + branch), log (oneline history, newest first), diff (working-tree or vs a rev), show (one commit/its diff), blame (line authors for a file). WRITE: add (stage a pathspec, or everything with no path), commit (needs a message), branch (create, or list with no rev; warns when a branch name already exists), checkout (switch rev, or restore a path), stash (push/pop/list/drop via rev), fetch, pull, push. Remote ops take `rev` as an optional remote or \"remote branch\" spec (e.g. \"origin\", \"origin main\"); push suggests upstream tracking when the current branch has none. Optionally restrict with a pathspec `path` and a revision/range `rev`; cap log lines with `limit` (default 20). `reset` and history rewriting still go through run_command. Not available in Plan mode for the write subcommands."),
                 parameters: json!({
                     "type": "object",
                     "properties": {
-                        "subcommand": {"type": "string", "enum": git_subcommands(), "description": "Git subcommand. Local only — no push/fetch/reset."},
+                        "subcommand": {"type": "string", "enum": git_subcommands(), "description": "Git subcommand. `fetch`, `pull` and `push` are write actions hidden in Plan mode."},
                         "path": {"type": "string", "description": "Optional repo-relative pathspec. For `add` this is what gets staged (omit to stage everything); for `checkout` it restores that path from HEAD."},
-                        "rev": {"type": "string", "description": "Revision, range or name, depending on subcommand: log/diff/show/blame take a rev or range (e.g. HEAD, HEAD~3, main, HEAD~5..HEAD); `branch` takes the new branch name; `checkout` takes the branch to switch to; `stash` takes push|pop|list|drop|show"},
+                        "rev": {"type": "string", "description": "Revision, range, name or remote spec, depending on subcommand: log/diff/show/blame take a rev or range (e.g. HEAD, HEAD~3, main, HEAD~5..HEAD); `branch` takes the new branch name; `checkout` takes the branch to switch to; `stash` takes push|pop|list|drop|show; fetch/pull/push take an optional remote or \"remote branch\" (e.g. \"origin main\")"},
                         "limit": {"type": "integer", "description": "Max entries for log (default 20, max 500)"},
                         "message": {"type": "string", "description": "Commit message. Required for `commit`."}
                     },
                     "required": ["subcommand"]
+                }),
+            },
+        },
+        ToolDef {
+            r#type: "function",
+            function: FunctionDef {
+                name: Cow::Borrowed("gh_pr"),
+                description: Cow::Borrowed("Open, list or view pull/merge requests using the `gh` GitHub CLI (falls back to `glab` for GitLab). Actions: create (needs title; optional body, head, base), list (recent open PRs), view (optional number; defaults to the current branch's PR). Requires an authenticated gh/glab login in the environment. `create` is a write action hidden in Plan mode; list/view are read-only."),
+                parameters: json!({
+                    "type": "object",
+                    "properties": {
+                        "action": {"type": "string", "enum": ["create", "list", "view"], "description": "PR operation"},
+                        "title": {"type": "string", "description": "PR/MR title (required for create)"},
+                        "body": {"type": "string", "description": "PR/MR description (optional for create)"},
+                        "head": {"type": "string", "description": "Source/head branch for create (optional)"},
+                        "base": {"type": "string", "description": "Target/base branch for create (optional)"},
+                        "number": {"type": "integer", "description": "PR/MR number for view (optional; defaults to current branch)"}
+                    },
+                    "required": ["action"]
                 }),
             },
         },
@@ -2666,12 +3538,73 @@ pub fn tool_defs() -> Vec<ToolDef> {
         ToolDef {
             r#type: "function",
             function: FunctionDef {
-                name: Cow::Borrowed("start_process"),
-                description: Cow::Borrowed("Start a long-lived process that keeps running across tool calls (dev server, watcher, REPL). Returns its id. Poll output with poll_process. Plain pipes, not a PTY."),
+                name: Cow::Borrowed("semantic_search"),
+                description: Cow::Borrowed("Search the workspace by concept rather than exact text (e.g. 'where do token authorization errors get handled?'). Embeds files through the active provider's /embeddings endpoint into a cached local vector index and ranks the closest chunks; falls back to lexical chunk ranking with a notice when embeddings are unavailable. Returns path:line range plus a snippet. Read-only and safe in Plan mode; respects read permission rules."),
                 parameters: json!({
                     "type": "object",
                     "properties": {
-                        "command": {"type": "string", "description": "Shell command to run (via sh -c)"}
+                        "query": {"type": "string", "description": "Natural-language description of what you are looking for"},
+                        "top_k": {"type": "integer", "description": "Number of chunks to return (default 6, clamped 1-20)"}
+                    },
+                    "required": ["query"]
+                }),
+            },
+        },
+        ToolDef {
+            r#type: "function",
+            function: FunctionDef {
+                name: Cow::Borrowed("find_symbol"),
+                description: Cow::Borrowed("Find function/class/struct/type declarations by name across workspace source files without needing a language server. Uses tree-sitter ASTs for Rust, Python, JS/TS, Go, C/C++, Java, HTML/CSS, JSON/TOML/YAML and a line-heuristic fallback for other languages; use lsp when exact types or references are needed."),
+                parameters: json!({
+                    "type": "object",
+                    "properties": {
+                        "query": {"type": "string", "description": "Symbol name or substring (case-insensitive)"},
+                        "path": {"type": "string", "description": "Optional file or directory to search, relative to cwd"}
+                    },
+                    "required": ["query"]
+                }),
+            },
+        },
+        ToolDef {
+            r#type: "function",
+            function: FunctionDef {
+                name: Cow::Borrowed("outline_symbols"),
+                description: Cow::Borrowed("Return a token-efficient tree-sitter AST outline for one file: indented functions, classes, structs, traits, impl blocks, methods, fields, config keys/elements with line ranges, nesting depth and leading doc comments/docstrings. Supported: Rust, Python, JS/TS, Go, C/C++, Java, HTML/CSS, JSON, TOML, YAML. Instant, no LSP server needed."),
+                parameters: json!({
+                    "type": "object",
+                    "properties": {
+                        "file": {"type": "string", "description": "Path to a source/config file, relative to cwd"}
+                    },
+                    "required": ["file"]
+                }),
+            },
+        },
+        ToolDef {
+            r#type: "function",
+            function: FunctionDef {
+                name: Cow::Borrowed("ast_query"),
+                description: Cow::Borrowed("Parse one file with tree-sitter and list symbols filtered by kind and/or maximum nesting depth. Kinds include function, method, class, struct, enum, trait, interface, impl, type, const, macro, module, field, element, rule, key, table (aliases like fn/mod accepted). depth=0 leaves only top-level declarations. Returns line ranges, doc comments and short signature lines."),
+                parameters: json!({
+                    "type": "object",
+                    "properties": {
+                        "file": {"type": "string", "description": "Path to a source/config file, relative to cwd"},
+                        "symbol_type": {"type": "string", "description": "Optional symbol kind filter (e.g. function, class, struct, impl, method, key)"},
+                        "depth": {"type": "integer", "description": "Optional maximum nesting depth (0 = top-level only)"}
+                    },
+                    "required": ["file"]
+                }),
+            },
+        },
+        ToolDef {
+            r#type: "function",
+            function: FunctionDef {
+                name: Cow::Borrowed("start_process"),
+                description: Cow::Borrowed("Start a long-lived process that keeps running across tool calls (dev server, watcher, REPL, interactive CLI). Returns its id. Set pty=true for tools that require a TTY; poll output with poll_process."),
+                parameters: json!({
+                    "type": "object",
+                    "properties": {
+                        "command": {"type": "string", "description": "Shell command to run (via sh -c)"},
+                        "pty": {"type": "boolean", "description": "Allocate a pseudo-terminal (TTY) for interactive CLIs/TUIs. write_process then sends input verbatim (include '\\n' for Enter); eof sends Ctrl-D."}
                     },
                     "required": ["command"]
                 }),
@@ -2695,7 +3628,7 @@ pub fn tool_defs() -> Vec<ToolDef> {
             r#type: "function",
             function: FunctionDef {
                 name: Cow::Borrowed("write_process"),
-                description: Cow::Borrowed("Send input to a managed process's stdin (newline appended). eof=true instead closes stdin — the 'done writing' signal for REPLs. Returns the process's reaction."),
+                description: Cow::Borrowed("Send input to a managed process's stdin (newline appended for pipe processes; verbatim for PTY processes). eof=true closes stdin (Ctrl-D for PTY). Returns the process's reaction."),
                 parameters: json!({
                     "type": "object",
                     "properties": {
@@ -2718,6 +3651,36 @@ pub fn tool_defs() -> Vec<ToolDef> {
                         "id": {"type": "integer", "description": "Process id from start_process"}
                     },
                     "required": ["id"]
+                }),
+            },
+        },
+        ToolDef {
+            r#type: "function",
+            function: FunctionDef {
+                name: Cow::Borrowed("send_signal"),
+                description: Cow::Borrowed("Send a signal to a managed process and its group, then report whether it exited. Use SIGINT or SIGTERM for graceful shutdown/cleanup before stop_process; SIGKILL force-kills."),
+                parameters: json!({
+                    "type": "object",
+                    "properties": {
+                        "id": {"type": "integer", "description": "Process id from start_process"},
+                        "signal": {"type": "string", "enum": ["SIGINT", "SIGTERM", "SIGHUP", "SIGKILL"], "description": "Signal to send (SIGINT, SIGTERM, SIGHUP or SIGKILL)"}
+                    },
+                    "required": ["id", "signal"]
+                }),
+            },
+        },
+        ToolDef {
+            r#type: "function",
+            function: FunctionDef {
+                name: Cow::Borrowed("memory"),
+                description: Cow::Borrowed("Store or delete a persistent project memory entry in .laudacode/memory.json (loaded into system context in future sessions). Set a key by passing value; omit value to delete it. Use for stable project facts, commands and decisions, not transient task state."),
+                parameters: json!({
+                    "type": "object",
+                    "properties": {
+                        "key": {"type": "string", "description": "Short key or topic (e.g. 'build-command')"},
+                        "value": {"type": "string", "description": "Value to store; omit to delete the key"}
+                    },
+                    "required": ["key"]
                 }),
             },
         },
@@ -2760,20 +3723,33 @@ pub fn plan_tool_defs() -> Vec<ToolDef> {
                     | "view_image"
                     | "grep"
                     | "glob"
+                    | "find_symbol"
+                    | "outline_symbols"
+                    | "ast_query"
+                    | "semantic_search"
                     | "fetch_url"
+                    | "browser_screenshot"
+                    | "browser_inspect"
+                    | "gh_pr"
                     | "git"
                     | "lsp"
             )
         })
-        // `git` stays in the Plan toolset for its reads, so the subcommand enum
-        // is narrowed to the read half. Without this the model is shown
-        // `commit`/`checkout`, calls one, and gets the generic "you are in
-        // PLAN mode" rejection instead of a capability it actually has.
+        // `git` and `gh_pr` stay in the Plan toolset for their reads, so the
+        // schemas are narrowed to the read half. Without this the model is
+        // shown `commit`/`checkout`/`create`, calls one, and gets the generic
+        // "you are in PLAN mode" rejection instead of a capability it has.
         .map(|mut t| {
             if t.function.name == "git" {
                 t.function.parameters["properties"]["subcommand"]["enum"] = json!(GIT_READ);
                 t.function.parameters["properties"]["subcommand"]["description"] = json!(
-                    "Read-only git subcommand (Plan mode hides add/commit/branch/checkout/stash)"
+                    "Read-only git subcommand (Plan mode hides add/commit/branch/checkout/stash/fetch/pull/push)"
+                );
+            }
+            if t.function.name == "gh_pr" {
+                t.function.parameters["properties"]["action"]["enum"] = json!(["list", "view"]);
+                t.function.parameters["properties"]["action"]["description"] = json!(
+                    "Read-only PR action (Plan mode hides create)"
                 );
             }
             t
@@ -3102,16 +4078,18 @@ mod tests {
     }
 
     #[test]
-    fn git_allowlist_is_local_only() {
-        // Remote and history-rewriting operations stay behind run_command,
-        // which runs the dangerous-command detector on a real command line.
-        for sub in [
-            "push", "fetch", "pull", "reset", "rebase", "remote", "clean",
-        ] {
+    fn git_allowlist_has_remotes_but_no_history_rewrites() {
+        // History rewriting/cleanup stays behind run_command, which runs the
+        // dangerous-command detector on a real command line.
+        for sub in ["reset", "rebase", "remote", "clean"] {
             assert!(
                 parse_tool_action("git", &format!(r#"{{"subcommand":"{sub}"}}"#)).is_err(),
                 "`git {sub}` must not be reachable through the git tool"
             );
+        }
+        for sub in ["fetch", "pull", "push"] {
+            let a = parse_tool_action("git", &format!(r#"{{"subcommand":"{sub}"}}"#)).unwrap();
+            assert!(!a.is_read_only(), "git {sub} must not be read-only");
         }
         // And no write subcommand is a read.
         let cwd = Path::new(".");
@@ -3146,10 +4124,13 @@ mod tests {
                 "{args}"
             );
         }
-        // checkout/stash can drop uncommitted work the prompt cannot show.
+        // checkout/stash can drop uncommitted work, and pull/push can merge or
+        // publish it; all ask even in full-auto.
         for args in [
             r#"{"subcommand":"checkout","rev":"main"}"#,
             r#"{"subcommand":"stash","rev":"drop"}"#,
+            r#"{"subcommand":"pull","rev":"origin main"}"#,
+            r#"{"subcommand":"push","rev":"origin main"}"#,
         ] {
             assert_eq!(
                 parse_tool_action("git", args).unwrap().danger(cwd),
@@ -3157,6 +4138,12 @@ mod tests {
                 "{args}"
             );
         }
+        assert_eq!(
+            parse_tool_action("git", r#"{"subcommand":"fetch","rev":"origin"}"#)
+                .unwrap()
+                .danger(cwd),
+            Danger::Moderate
+        );
         // A dangerous payload smuggled through an otherwise-Moderate write is
         // still High, because danger() runs the same detector the shell uses.
         let sneaky = parse_tool_action(
@@ -3214,6 +4201,16 @@ mod tests {
             (r#"{"subcommand":"stash","rev":"pop"}"#, "git stash pop"),
             (r#"{"subcommand":"log","rev":"HEAD~2"}"#, "git log HEAD~2"),
             (r#"{"subcommand":"worktree"}"#, "git worktree list"),
+            (r#"{"subcommand":"fetch"}"#, "git fetch"),
+            (
+                r#"{"subcommand":"fetch","rev":"origin main"}"#,
+                "git fetch origin main",
+            ),
+            (r#"{"subcommand":"pull","rev":"origin"}"#, "git pull origin"),
+            (
+                r#"{"subcommand":"push","rev":"origin feature"}"#,
+                "git push origin feature",
+            ),
         ] {
             let a = parse_tool_action("git", args).unwrap();
             let Action::Git {
@@ -3336,22 +4333,251 @@ mod tests {
             parse_tool_action("stop_process", r#"{"id":1}"#).unwrap(),
             Action::StopProcess { id: 1 }
         ));
+        assert!(matches!(
+            parse_tool_action("start_process", r#"{"command":"bash","pty":true}"#).unwrap(),
+            Action::StartProcess { pty: true, .. }
+        ));
+        let sig = parse_tool_action("send_signal", r#"{"id":1,"signal":"sigterm"}"#).unwrap();
+        assert_eq!(sig.danger(&cwd), Danger::Moderate);
+        assert!(matches!(sig, Action::SendSignal { id: 1, ref signal } if signal == "SIGTERM"));
+        assert!(parse_tool_action("send_signal", r#"{"id":1,"signal":"  "}"#).is_err());
+    }
+
+    #[test]
+    fn symbol_browser_and_memory_tools_parse_and_classify() {
+        let base = std::env::temp_dir().join(format!("lc-toolcls-{}", std::process::id()));
+        let cwd = base.join("proj");
+        std::fs::create_dir_all(&cwd).unwrap();
+        let shot = parse_tool_action(
+            "browser_screenshot",
+            r#"{"url":"http://localhost:3000","width":800,"height":600}"#,
+        )
+        .unwrap();
+        assert!(matches!(
+            shot,
+            Action::BrowserScreenshot {
+                width: 800,
+                height: 600,
+                ..
+            }
+        ));
+        assert!(shot.is_read_only());
+        assert_eq!(shot.danger(&cwd), Danger::Safe);
+        let defaults = parse_tool_action("browser_screenshot", r#"{"url":"http://x"}"#).unwrap();
+        assert!(matches!(
+            defaults,
+            Action::BrowserScreenshot {
+                width: 1280,
+                height: 800,
+                ..
+            }
+        ));
+
+        let sym = parse_tool_action("find_symbol", r#"{"query":"main"}"#).unwrap();
+        assert!(sym.is_read_only());
+        assert_eq!(sym.danger(&cwd), Danger::Safe);
+        let outside =
+            parse_tool_action("find_symbol", r#"{"query":"main","path":"/etc"}"#).unwrap();
+        assert_eq!(outside.danger(&cwd), Danger::High);
+        assert!(parse_tool_action("find_symbol", r#"{"query":"  "}"#).is_err());
+
+        let set = parse_tool_action("memory", r#"{"key":"build","value":"cargo test"}"#).unwrap();
+        assert!(!set.is_read_only());
+        assert!(!set.mutates_files());
+        assert_eq!(set.danger(&cwd), Danger::Moderate);
+        let del = parse_tool_action("memory", r#"{"key":"build"}"#).unwrap();
+        assert!(matches!(del, Action::Memory { ref value, .. } if value.is_none()));
+
+        let plan_names: Vec<String> = plan_tool_defs()
+            .into_iter()
+            .map(|t| t.function.name.to_string())
+            .collect();
+        assert!(plan_names.contains(&"find_symbol".to_string()));
+        assert!(plan_names.contains(&"browser_screenshot".to_string()));
+        assert!(!plan_names.contains(&"memory".to_string()));
+        assert!(!plan_names.contains(&"send_signal".to_string()));
+        std::fs::remove_dir_all(&base).ok();
+    }
+
+    #[test]
+    fn ast_browser_semantic_and_pr_tools_parse_and_classify() {
+        let cwd = Path::new(".");
+        // Tree-sitter navigation tools.
+        let outline = parse_tool_action("outline_symbols", r#"{"file":"src/main.rs"}"#).unwrap();
+        assert!(outline.is_read_only());
+        assert_eq!(outline.danger(cwd), Danger::Safe);
+        let outside =
+            parse_tool_action("outline_symbols", r#"{"file":"/etc/passwd"}"#).unwrap();
+        assert_eq!(outside.danger(cwd), Danger::High);
+        let ast = parse_tool_action(
+            "ast_query",
+            r#"{"file":"lib.py","symbol_type":"  ","depth":999}"#,
+        )
+        .unwrap();
+        assert!(matches!(
+            ast,
+            Action::AstQuery { depth: Some(64), symbol_type: None, .. }
+        ));
+        assert!(ast.is_read_only());
+
+        // Browser DOM inspects and interactions.
+        let inspect = parse_tool_action(
+            "browser_inspect",
+            r#"{"url":"http://localhost:3000","width":99999,"height":50}"#,
+        )
+        .unwrap();
+        assert!(matches!(
+            inspect,
+            Action::BrowserInspect { width: 4000, height: 200, .. }
+        ));
+        assert!(inspect.is_read_only());
+        assert_eq!(inspect.danger(cwd), Danger::Safe);
+        let click = parse_tool_action(
+            "browser_action",
+            r##"{"url":"http://localhost:3000","action":"Click","selector":"#ok"}"##,
+        )
+        .unwrap();
+        assert!(!click.is_read_only());
+        assert_eq!(click.danger(cwd), Danger::Moderate);
+        assert!(parse_tool_action(
+            "browser_action",
+            r##"{"url":"http://x","action":"type","selector":"#q"}"##,
+        )
+        .is_err());
+        assert!(parse_tool_action(
+            "browser_action",
+            r#"{"url":"http://x","action":"click"}"#,
+        )
+        .is_err());
+        assert!(parse_tool_action(
+            "browser_action",
+            r##"{"url":"http://x","action":"hover","selector":"#q"}"##,
+        )
+        .is_err());
+
+        // Semantic search defaults and clamping.
+        let sem = parse_tool_action("semantic_search", r#"{"query":" auth bug "}"#).unwrap();
+        assert!(matches!(sem, Action::SemanticSearch { top_k: 6, .. }));
+        assert!(sem.is_read_only());
+        assert_eq!(sem.danger(cwd), Danger::Safe);
+        let sem_max =
+            parse_tool_action("semantic_search", r#"{"query":"x","top_k":99}"#).unwrap();
+        assert!(matches!(sem_max, Action::SemanticSearch { top_k: 20, .. }));
+        assert!(parse_tool_action("semantic_search", r#"{"query":"  "}"#).is_err());
+
+        // Pull-request tool parsing, danger and permission rendering.
+        let list = parse_tool_action("gh_pr", r#"{"action":"list"}"#).unwrap();
+        assert!(list.is_read_only());
+        assert_eq!(list.danger(cwd), Danger::Safe);
+        assert_eq!(list.describe(), "gh pr list");
+        let view = parse_tool_action("gh_pr", r#"{"action":"View","number":42}"#).unwrap();
+        assert!(view.is_read_only());
+        assert_eq!(view.describe(), "gh pr view 42");
+        let create = parse_tool_action(
+            "gh_pr",
+            r#"{"action":"create","title":"Fix bug","body":"secret body","head":"feat","base":"main"}"#,
+        )
+        .unwrap();
+        assert!(!create.is_read_only());
+        assert_eq!(create.danger(cwd), Danger::Moderate);
+        assert_eq!(
+            create.describe(),
+            "gh pr create Fix bug --head feat --base main"
+        );
+        assert!(!create.describe().contains("secret body"));
+        assert!(parse_tool_action("gh_pr", r#"{"action":"create"}"#).is_err());
+        assert!(parse_tool_action("gh_pr", r#"{"action":"merge"}"#).is_err());
+        assert!(parse_tool_action(
+            "gh_pr",
+            r#"{"action":"create","title":"t","head":"--repo"}"#,
+        )
+        .is_err());
+
+        // CLI argv builders: GitHub (gh) and GitLab (glab).
+        assert_eq!(
+            gh_pr_argv(
+                "create",
+                Some("T"),
+                Some("B"),
+                Some("feat"),
+                Some("main"),
+                None,
+                false
+            ),
+            vec![
+                "pr", "create", "--title", "T", "--body", "B", "--head", "feat", "--base", "main"
+            ]
+        );
+        assert_eq!(
+            gh_pr_argv(
+                "create",
+                Some("T"),
+                None,
+                Some("feat"),
+                Some("main"),
+                None,
+                true
+            ),
+            vec![
+                "mr",
+                "create",
+                "--title",
+                "T",
+                "--description",
+                "",
+                "--source-branch",
+                "feat",
+                "--target-branch",
+                "main"
+            ]
+        );
+        assert_eq!(gh_pr_argv("list", None, None, None, None, None, false), vec!["pr", "list", "--limit", "30"]);
+        assert_eq!(gh_pr_argv("view", None, None, None, None, Some(7), true), vec!["mr", "view", "7"]);
+
+        // Plan mode narrows schemas and omits write-only tools.
+        let plan = plan_tool_defs();
+        let names: Vec<String> = plan
+            .iter()
+            .map(|t| t.function.name.to_string())
+            .collect();
+        for expected in [
+            "outline_symbols",
+            "ast_query",
+            "semantic_search",
+            "browser_inspect",
+            "gh_pr",
+        ] {
+            assert!(names.contains(&expected.to_string()), "missing {expected}");
+        }
+        assert!(!names.contains(&"browser_action".to_string()));
+        assert!(!names.contains(&"async_delegate".to_string()));
+        let pr_schema = plan.iter().find(|t| t.function.name == "gh_pr").unwrap();
+        assert_eq!(
+            pr_schema.function.parameters["properties"]["action"]["enum"],
+            json!(["list", "view"])
+        );
+        let git_schema = plan.iter().find(|t| t.function.name == "git").unwrap();
+        let repos = git_schema.function.parameters["properties"]["subcommand"]["enum"]
+            .as_array()
+            .unwrap();
+        assert!(!repos.iter().any(|v| v == "push"));
     }
 
     #[test]
     fn resolve_normalizes_parent_dirs() {
-        let cwd = Path::new("/tmp/proj");
+        let cwd = std::env::temp_dir().join("proj");
         assert_eq!(
-            resolve_in(cwd, "src/../lib.rs").unwrap(),
-            PathBuf::from("/tmp/proj/lib.rs")
+            resolve_in(&cwd, "src/../lib.rs").unwrap(),
+            cwd.join("lib.rs")
         );
         assert_eq!(
-            resolve_in(cwd, "../outside.txt").unwrap(),
-            PathBuf::from("/tmp/outside.txt")
+            resolve_in(&cwd, "../outside.txt").unwrap(),
+            cwd.parent().unwrap().join("outside.txt")
         );
+        let abs = cwd.join("abs.txt");
         assert_eq!(
-            resolve_in(cwd, "/abs/path.txt").unwrap(),
-            PathBuf::from("/abs/path.txt")
+            resolve_in(&cwd, &abs.to_string_lossy()).unwrap(),
+            abs
         );
     }
 
@@ -3634,6 +4860,60 @@ mod tests {
     /// a hand-written string would pass while they disagreed with each other.
     /// This runs the real binary and reads back what it acted on.
     #[test]
+    fn git_remote_push_hints_upstream_and_branch_collision_is_reported() {
+        let dir = git_fixture("remotework");
+        let remote = dir.with_extension("remotebare");
+        let _ = std::fs::remove_dir_all(&remote);
+        let out = std::process::Command::new("git")
+            .args(["init", "--bare", "-q"])
+            .arg(&remote)
+            .output()
+            .unwrap();
+        assert!(
+            out.status.success(),
+            "bare init failed: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        let out = std::process::Command::new("git")
+            .args(["remote", "add", "origin"])
+            .arg(&remote)
+            .current_dir(&dir)
+            .output()
+            .unwrap();
+        assert!(
+            out.status.success(),
+            "remote add failed: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+
+        // Branch collision returns a hint instead of clobbering the ref.
+        let out = git_out(&dir, "branch", None, Some("feature"), None);
+        assert!(out.contains("[exit: 0]"), "{out}");
+        let again = git_out(&dir, "branch", None, Some("feature"), None);
+        assert!(again.contains("already exists"), "{again}");
+
+        // Plain push without upstream explains how to push; explicit remote +
+        // branch succeeds and reaches the bare repo.
+        let hint = git_out(&dir, "push", None, None, None);
+        assert!(hint.contains("no upstream configured"), "{hint}");
+        let pushed = git_out(&dir, "push", None, Some("origin main"), None);
+        assert!(pushed.contains("[exit: 0]"), "{pushed}");
+        let bare_refs = std::process::Command::new("git")
+            .args(["rev-parse", "--verify", "refs/heads/main"])
+            .current_dir(&remote)
+            .output()
+            .unwrap();
+        assert!(bare_refs.status.success());
+
+        // Fetch accepts an explicit remote and succeeds.
+        let fetched = git_out(&dir, "fetch", None, Some("origin"), None);
+        assert!(fetched.contains("[exit: 0]"), "{fetched}");
+
+        std::fs::remove_dir_all(&dir).ok();
+        std::fs::remove_dir_all(&remote).ok();
+    }
+
+    #[test]
     fn git_command_line_promises_match_what_git_actually_receives() {
         let dir = git_fixture("promise");
         let st = std::process::Command::new("git")
@@ -3721,14 +5001,38 @@ mod tests {
     }
 
     #[test]
-    fn git_rejects_remote_subcommands_at_both_layers() {
+    fn git_rejects_rewrites_and_remote_option_injection() {
         // The parse layer (model-facing) and run_git (defence in depth).
         let dir = git_fixture("remote");
-        for sub in ["push", "fetch", "reset"] {
+        for sub in ["reset", "rebase", "remote", "clean"] {
             assert!(parse_tool_action("git", &format!(r#"{{"subcommand":"{sub}"}}"#)).is_err());
             assert!(
                 block_on(run_git(&dir, sub, None, None, None, None)).is_err(),
                 "{sub}"
+            );
+        }
+        // Remote ops are allowlisted, but operands are never flags and at most
+        // a remote + branch are accepted.
+        for sub in ["fetch", "pull", "push"] {
+            assert!(parse_tool_action("git", &format!(r#"{{"subcommand":"{sub}"}}"#)).is_ok());
+            let err = block_on(run_git(&dir, sub, None, Some("--force"), None, None))
+                .unwrap_err();
+            assert!(
+                format!("{err:#}").contains("may not start with '-'"),
+                "{sub}: {err:#}"
+            );
+            assert!(block_on(run_git(
+                &dir,
+                sub,
+                None,
+                Some("origin main extra"),
+                None,
+                None
+            ))
+            .is_err());
+            assert_eq!(
+                split_remote_spec(Some("origin feature")).unwrap(),
+                vec!["origin", "feature"]
             );
         }
         std::fs::remove_dir_all(&dir).ok();

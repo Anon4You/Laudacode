@@ -220,15 +220,16 @@ mod tests {
 
     #[test]
     fn disabled_even_with_a_file_stays_off() {
+        let path = std::env::temp_dir().join("should-never-be-created.jsonl");
         let cfg = Logging {
             enabled: false,
-            file: Some("/tmp/should-never-be-created.jsonl".into()),
+            file: Some(path.to_string_lossy().into_owned()),
             stderr: true,
         };
         assert!(!cfg.is_active());
         let l = Logger::from_config(&cfg);
         assert!(!l.is_active());
-        assert!(!std::path::Path::new("/tmp/should-never-be-created.jsonl").exists());
+        assert!(!path.exists());
     }
 
     #[test]

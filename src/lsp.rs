@@ -1565,16 +1565,16 @@ mod tests {
 
     #[test]
     fn uris_survive_spaces_and_unicode() {
-        let p = Path::new("/tmp/my project/a b/\u{4F60}.rs");
+        let p = Path::new("/work/my project/a b/\u{4F60}.rs");
         let uri = path_to_uri(p);
-        assert!(uri.starts_with("file:///tmp/my%20project/"), "{uri}");
+        assert!(uri.starts_with("file:///work/my%20project/"), "{uri}");
         assert!(uri.contains("%E4%BD%A0"), "{uri}");
         assert_eq!(uri_to_path(&uri).as_deref(), Some(p));
         // An authority we do not serve is rejected rather than mangled.
         assert_eq!(uri_to_path("file://elsewhere/tmp/x.rs"), None);
         assert_eq!(
-            uri_to_path("file:///tmp/x.rs").unwrap(),
-            Path::new("/tmp/x.rs")
+            uri_to_path("file:///work/x.rs").unwrap(),
+            Path::new("/work/x.rs")
         );
     }
 

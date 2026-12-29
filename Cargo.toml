@@ -1,6 +1,6 @@
 [package]
 name = "laudacode"
-version = "0.13.6"
+version = "0.14.0"
 edition = "2021"
 rust-version = "1.75"
 authors = ["Anon4You"]
@@ -31,6 +31,20 @@ dirs = "5"
 ratatui = { version = "0.28", default-features = false, features = ["crossterm", "unstable-rendered-line-info"] }
 unicode-width = "0.1"
 regex = { version = "1", default-features = false, features = ["std", "perf", "unicode"] }
+tree-sitter = "0.25"
+tree-sitter-rust = "0.24"
+tree-sitter-python = "0.25"
+tree-sitter-javascript = "0.25"
+tree-sitter-typescript = "0.23"
+tree-sitter-go = "0.25"
+tree-sitter-c = "0.24"
+tree-sitter-cpp = "0.23"
+tree-sitter-java = "0.23"
+tree-sitter-html = "0.23"
+tree-sitter-css = "0.25"
+tree-sitter-json = "0.24"
+tree-sitter-toml-ng = "0.7"
+tree-sitter-yaml = "0.7"
 
 [profile.release]
 opt-level = 3

@@ -16,9 +16,9 @@ pub fn have(bin: &str) -> bool {
         return false;
     };
     let exts: &[&str] = if cfg!(windows) { &[".exe", ".cmd", ".bat", ""] } else { &[""] };
-    path.split(':').any(|dir| {
+    std::env::split_paths(&path).any(|dir| {
         exts.iter().any(|ext| {
-            let p = PathBuf::from(dir).join(format!("{bin}{ext}"));
+            let p = dir.join(format!("{bin}{ext}"));
             p.is_file()
         })
     })

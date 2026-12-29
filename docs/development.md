@@ -29,8 +29,15 @@ laudacode exec "list the files in this directory"
 | `src/config.rs` | Config load/save, provider resolution, environment precedence |
 | `src/trust.rs` | Startup folder-trust gate and saved per-folder decisions |
 | `src/agent.rs` | Agent loop, approval handling, system prompt, compaction |
-| `src/api.rs` | OpenAI-compatible client, SSE streaming, tool calls, vision |
-| `src/tools.rs` | Tool schemas and execution |
+| `src/api.rs` | OpenAI-compatible client, SSE streaming, tool calls, embeddings, vision |
+| `src/tools.rs` | Tool schemas and execution, git/PR helpers |
+| `src/agents.rs` | Specialist registry, synchronous delegation, async job runner |
+| `src/symbols.rs` | Tree-sitter AST outlines/queries and symbol search |
+| `src/browser.rs` | Headless screenshots, DOM snapshots, browser actions |
+| `src/semantic.rs` | Embedding index/cache with lexical fallback |
+| `src/sandbox.rs` | Opt-in bubblewrap wrapper for shell tools |
+| `src/memory.rs` | Project memory and rules files |
+| `src/budget.rs` | Token/cost budgets and context telemetry |
 | `src/permissions.rs` | Allow/ask/deny rule engine |
 | `src/mcp.rs`, `src/lsp.rs` | Stdio MCP and LSP clients |
 | `src/session.rs` | Conversation persistence, resume, archives, checkpoints |

@@ -68,7 +68,28 @@ To revoke access, remove the path from `trusted_folders` in the config file.
   configured overrides.
 - Shell commands are classified before approval. Dangerous commands ask even in
   FULL AUTO.
+- Native git `pull` and `push` always ask even in FULL AUTO; `gh_pr create` is a
+  write action and is hidden in PLAN mode. Remote git operands are passed as
+  argv and may not start with `-` (no `--force`/`--upload-pack` injection).
+- `browser_action` can submit forms or trigger requests and asks outside FULL
+  AUTO.
 - Logs and prompt history are created with owner-only permissions on Unix.
+
+## Shell sandbox
+
+`[sandbox] enabled = true` runs `run_command` and `start_process` through
+bubblewrap (`bwrap`) on Linux:
+
+- The workspace is mounted read-write; system binary directories are read-only.
+- `HOME` points at the workspace and `TMPDIR` at a private `/tmp`; the child
+  environment is scrubbed of API keys and other secrets.
+- Other host paths are hidden unless listed in `allow_read` (read-only) or
+  `allow_write` (read-write).
+- Network access is **not** isolated inside the sandbox; use permissions or a
+  network policy if that matters.
+- When `bwrap` is missing, or on non-Linux platforms (including
+  Android/Termux), commands fail with an explicit refusal instead of running
+  unsandboxed. `proot`/`chroot` is not treated as a security boundary.
 
 ## Related documentation
 

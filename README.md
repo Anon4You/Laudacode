@@ -52,20 +52,24 @@ Linux, macOS, and other Unix-like systems.
 **Agent**
 
 - Multi-step tool loop with parallel read-only calls and streamed reasoning.
-- File edits, `grep`/`glob` search, shell commands, managed processes, web
-  fetch/search, and local Git.
-- Specialist sub-agents: `planner`, `researcher`, `coder`, `reviewer`, `tester`.
-- Reusable skills, npm plugins, custom slash commands, `AGENTS.md`, and image
-  input.
+- File edits, `grep`/`glob` search, tree-sitter AST outlines and symbol queries,
+  semantic code search, shell commands, managed processes, web fetch/search,
+  browser DOM inspection/actions, and Git including remote fetch/pull/push and
+  `gh_pr` pull-request workflows.
+- Specialist sub-agents: `planner`, `researcher`, `coder`, `reviewer`, `tester`,
+  plus background `async_delegate` jobs with polling and cancellation.
+- Reusable skills, npm plugins, custom slash commands, `AGENTS.md`, persistent
+  project memory, and image input.
 
 **Safety**
 
 - Three approval modes: PLAN, BUILD, and FULL AUTO.
 - Per-tool `allow` / `ask` / `deny` glob rules; unmatched calls fall back to
   danger classification.
-- One-time folder trust, symlink-aware workspace containment, and secret-file
-  blocking.
-- Transactional multi-file patches, multi-turn `/undo`, and token/cost budgets.
+- One-time folder trust, symlink-aware workspace containment, secret-file
+  blocking, and opt-in bubblewrap sandboxing for shell tools on Linux.
+- Transactional multi-file patches, multi-turn `/undo`, and token/cost budgets
+  with 75% context auto-compaction.
 
 **Terminal**
 

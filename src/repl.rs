@@ -1700,6 +1700,7 @@ Create an AGENTS.md file for THIS project in this directory. First explore: read
                     let cwd = app.agent.cwd.clone();
                     let mode = app.agent.mode;
                     let permissions = app.agent.permissions.clone();
+                    let sandbox = app.agent.sandbox.clone();
                     let budget = crate::agents::BudgetGuard::new(
                         &app.agent.limits,
                         &app.agent.model,
@@ -1713,6 +1714,7 @@ Create an AGENTS.md file for THIS project in this directory. First explore: read
                         &cwd,
                         mode,
                         &permissions,
+                        &sandbox,
                         "reviewer",
                         &task,
                         sink,

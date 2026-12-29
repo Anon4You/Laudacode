@@ -147,10 +147,15 @@ fn sensitive(cwd: &Path, home: Option<&Path>, prefix: Option<&Path>) -> bool {
             | "/sys"
             | "/root"
             | "/tmp"
-            | "/data"
-            | "/data/data"
-            | "/data/data/com.termux"
-            | "/data/data/com.termux/files"
+            // macOS canonicalizes /tmp, /var and /etc under /private.
+            | "/private"
+            | "/private/tmp"
+            | "/private/var"
+            | "/private/etc"
+            | "/System"
+            | "/Library"
+            | "/Applications"
+            | "/Volumes"
     )
 }
 
@@ -169,38 +174,25 @@ mod tests {
     use super::*;
 
     fn home() -> &'static Path {
-        Path::new("/data/data/com.termux/files/home")
+        Path::new("/home/u")
     }
 
     #[test]
     fn home_system_and_config_dirs_are_sensitive() {
         let h = home();
         assert!(sensitive(h, Some(h), None));
-        assert!(sensitive(
-            Path::new("/data/data/com.termux/files"),
-            Some(h),
-            None
-        ));
-        assert!(sensitive(
-            Path::new("/data/data/com.termux/files/home/bin"),
-            Some(h),
-            None
-        ));
-        assert!(sensitive(
-            Path::new("/data/data/com.termux/files/home/.ssh"),
-            Some(h),
-            None
-        ));
-        assert!(!sensitive(
-            Path::new("/data/data/com.termux/files/home/projects/app"),
-            Some(h),
-            None
-        ));
+        assert!(sensitive(Path::new("/home"), Some(h), None));
+        assert!(sensitive(Path::new("/home/u/bin"), Some(h), None));
+        assert!(sensitive(Path::new("/home/u/.ssh"), Some(h), None));
+        assert!(!sensitive(Path::new("/home/u/projects/app"), Some(h), None));
         assert!(sensitive(Path::new("/etc"), None, None));
+        assert!(sensitive(Path::new("/private/tmp"), None, None));
+        assert!(sensitive(Path::new("/private/var"), None, None));
+        assert!(sensitive(Path::new("/System"), None, None));
         assert!(sensitive(
-            Path::new("/data/data/com.termux/files/usr/bin"),
+            Path::new("/opt/termux/bin"),
             None,
-            Some(Path::new("/data/data/com.termux/files/usr"))
+            Some(Path::new("/opt/termux"))
         ));
     }
 

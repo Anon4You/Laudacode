@@ -135,9 +135,9 @@ pub fn exceeded(
 }
 
 /// Fraction of the context window at which auto-compaction fires.
-pub const COMPACT_AT_FRACTION: f64 = 0.8;
+pub const COMPACT_AT_FRACTION: f64 = 0.75;
 
-/// Model-aware compact threshold: 80% of the assumed context window, with a
+/// Model-aware compact threshold: 75% of the assumed context window, with a
 /// sane floor so tiny advertised windows don't thrash.
 pub fn compact_threshold(ctx_window: u64) -> u64 {
     let threshold = (ctx_window as f64 * COMPACT_AT_FRACTION) as u64;
@@ -249,7 +249,7 @@ mod tests {
 
     #[test]
     fn compact_threshold_is_fraction_with_floor() {
-        assert_eq!(compact_threshold(128_000), 102_400);
+        assert_eq!(compact_threshold(128_000), 96_000);
         // A tiny window still gets a usable floor to avoid thrash.
         assert_eq!(compact_threshold(1_000), 4_000);
     }

@@ -83,6 +83,19 @@ pub fn write_in(root: &Path, path: &Path, bytes: &[u8]) -> Result<()> {
     }
     #[cfg(not(any(target_os = "linux", target_os = "android")))]
     {
+        // No /proc here (e.g. macOS): resolve the real parent and refuse an
+        // escape before writing.
+        let root_real =
+            std::fs::canonicalize(root).with_context(|| format!("resolving {}", root.display()))?;
+        let parent_real = std::fs::canonicalize(parent)
+            .with_context(|| format!("resolving {}", parent.display()))?;
+        if !parent_real.starts_with(&root_real) {
+            bail!(
+                "refusing to write {}: its parent resolved outside {}",
+                path.display(),
+                root.display()
+            );
+        }
         std::fs::write(path, bytes).with_context(|| format!("writing {}", path.display()))
     }
 }

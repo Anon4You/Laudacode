@@ -10,8 +10,8 @@ use serde::Deserialize;
 use serde_json::json;
 use std::borrow::Cow;
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
 
 /// Definition of one specialist the orchestrator can spawn.
 #[derive(Debug, Clone, Copy)]
@@ -40,6 +40,10 @@ pub static TEAM: &[AgentSpec] = &[
             "read_file",
             "grep",
             "glob",
+            "find_symbol",
+            "outline_symbols",
+            "ast_query",
+            "semantic_search",
             "fetch_url",
             "web_search",
         ],
@@ -56,8 +60,13 @@ pub static TEAM: &[AgentSpec] = &[
             "read_file",
             "grep",
             "glob",
+            "find_symbol",
+            "outline_symbols",
+            "ast_query",
+            "semantic_search",
             "fetch_url",
             "web_search",
+            "browser_inspect",
         ],
         read_only: true,
     },
@@ -84,7 +93,16 @@ pub static TEAM: &[AgentSpec] = &[
         prompt: "You are the REVIEWER. Examine the specified code/diff and report findings \
                  as: CRITICAL / WARNING / NIT lines with file:line references. If clean, \
                  say so explicitly.",
-        allowed: &["list_dir", "read_file", "grep", "glob"],
+        allowed: &[
+            "list_dir",
+            "read_file",
+            "grep",
+            "glob",
+            "find_symbol",
+            "outline_symbols",
+            "ast_query",
+            "semantic_search",
+        ],
         read_only: true,
     },
     AgentSpec {
@@ -239,6 +257,342 @@ pub fn delegate_tool_def(plan_mode: bool) -> ToolDef {
     }
 }
 
+/// Background sub-agent tools. Jobs run on their own thread + runtime so the
+/// orchestrator can keep inspecting or editing; interactive approvals cannot
+/// be shown asynchronously, so any action that would prompt is declined.
+pub fn async_delegate_tool_defs(plan_mode: bool) -> Vec<ToolDef> {
+    let names: Vec<String> = all_roles()
+        .into_iter()
+        .filter(|r| !plan_mode || r.read_only)
+        .map(|r| r.name)
+        .collect();
+    vec![
+        ToolDef {
+            r#type: "function",
+            function: FunctionDef {
+                name: Cow::Borrowed("async_delegate"),
+                description: Cow::Borrowed(
+                    "Start specialist sub-agent(s) in the background and return immediately \
+                     with job ids (job_N). Poll with poll_subagent and stop with cancel_subagent. \
+                     Background jobs cannot show interactive approval prompts: anything requiring \
+                     approval is automatically declined (safe reads and auto-approved edits still \
+                     run). Use synchronous delegate when a task needs shell commands or prompts. \
+                     Not available while [limits] max_tokens/max_cost_usd ceilings are configured.",
+                ),
+                parameters: json!({
+                    "type": "object",
+                    "properties": {
+                        "tasks": {
+                            "type": "array",
+                            "minItems": 1,
+                            "maxItems": 4,
+                            "items": {
+                                "type": "object",
+                                "properties": {
+                                    "agent": {
+                                        "type": "string",
+                                        "enum": names,
+                                        "description": "Specialist to spawn"
+                                    },
+                                    "task": {
+                                        "type": "string",
+                                        "description": "Precise, self-contained instructions"
+                                    }
+                                },
+                                "required": ["agent", "task"]
+                            }
+                        }
+                    },
+                    "required": ["tasks"]
+                }),
+            },
+        },
+        ToolDef {
+            r#type: "function",
+            function: FunctionDef {
+                name: Cow::Borrowed("poll_subagent"),
+                description: Cow::Borrowed("Check a background sub-agent job. Returns status (running/done/failed/cancelled), progress log tail, and the final report once finished. Completed jobs are reconciled into token usage, undo snapshots and post-edit hooks on first poll."),
+                parameters: json!({
+                    "type": "object",
+                    "properties": {
+                        "job_id": {"type": "string", "description": "Job id returned by async_delegate (e.g. job_1)"}
+                    },
+                    "required": ["job_id"]
+                }),
+            },
+        },
+        ToolDef {
+            r#type: "function",
+            function: FunctionDef {
+                name: Cow::Borrowed("cancel_subagent"),
+                description: Cow::Borrowed("Request cancellation of a running background sub-agent job. Cooperative cancellation stops it at the next round/stream step; poll with poll_subagent to confirm."),
+                parameters: json!({
+                    "type": "object",
+                    "properties": {
+                        "job_id": {"type": "string", "description": "Job id returned by async_delegate (e.g. job_1)"}
+                    },
+                    "required": ["job_id"]
+                }),
+            },
+        },
+    ]
+}
+
+#[derive(Debug, Deserialize)]
+struct JobIdArgs {
+    #[serde(alias = "id")]
+    job_id: String,
+}
+
+pub fn parse_job_id(arguments: &str, tool: &str) -> anyhow::Result<String> {
+    let parsed: JobIdArgs = serde_json::from_str(arguments)
+        .map_err(|e| anyhow::anyhow!("invalid {tool} arguments: {e}"))?;
+    let id = parsed.job_id.trim().to_string();
+    anyhow::ensure!(!id.is_empty(), "{tool} needs a job_id");
+    Ok(id)
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum JobStatus {
+    #[default]
+    Running,
+    Done,
+    Failed,
+    Cancelled,
+}
+
+impl JobStatus {
+    pub fn label(self) -> &'static str {
+        match self {
+            JobStatus::Running => "running",
+            JobStatus::Done => "done",
+            JobStatus::Failed => "failed",
+            JobStatus::Cancelled => "cancelled",
+        }
+    }
+}
+
+#[derive(Debug, Default)]
+pub struct JobShared {
+    pub status: JobStatus,
+    pub log: String,
+    pub result: Option<SubAgentResult>,
+}
+
+const JOB_LOG_LIMIT: usize = 8 * 1024;
+
+fn push_job_log(log: &mut String, chunk: &str) {
+    if chunk.is_empty() {
+        return;
+    }
+    log.push_str(chunk);
+    if log.len() > JOB_LOG_LIMIT {
+        let mut cut = log.len() - JOB_LOG_LIMIT;
+        while cut < log.len() && !log.is_char_boundary(cut) {
+            cut += 1;
+        }
+        *log = format!("[log trimmed]\n{}", &log[cut..]);
+        // Avoid growing the trim marker on every append.
+        if log.len() > JOB_LOG_LIMIT + 64 {
+            let excess = log.len() - JOB_LOG_LIMIT;
+            let mut cut = excess;
+            while cut < log.len() && !log.is_char_boundary(cut) {
+                cut += 1;
+            }
+            *log = log[cut..].to_string();
+        }
+    }
+}
+
+/// UI used inside a background job: records progress in the job log and
+/// declines every interactive prompt (the main transcript cannot prompt).
+struct JobUi {
+    state: Arc<Mutex<JobShared>>,
+    prefix: String,
+}
+
+impl JobUi {
+    fn write(&mut self, text: &str) {
+        let mut st = self.state.lock().unwrap_or_else(|p| p.into_inner());
+        push_job_log(&mut st.log, text);
+    }
+}
+
+impl UiSink for JobUi {
+    fn on_event(&mut self, ev: AgentEvent) {
+        let line = match ev {
+            AgentEvent::Content(s) => s,
+            AgentEvent::Reasoning(_) => return,
+            AgentEvent::ToolStart { name, summary } => {
+                format!("\n{}· {name}: {summary}\n", self.prefix)
+            }
+            AgentEvent::ToolDone {
+                name, ok, preview, ..
+            } => {
+                let mark = if ok { "✓" } else { "✗" };
+                let preview: String = preview.lines().next().unwrap_or("").chars().take(160).collect();
+                format!("{}· {mark} {name}: {preview}\n", self.prefix)
+            }
+            AgentEvent::ToolEdit { name, files } => {
+                let names: Vec<String> = files.iter().map(|f| f.path.clone()).collect();
+                format!("{}· {name} edited {}\n", self.prefix, names.join(", "))
+            }
+            AgentEvent::Notice(msg) => format!("\n{}! {msg}\n", self.prefix),
+            AgentEvent::Usage(_) | AgentEvent::Todo(_) => return,
+        };
+        self.write(&line);
+    }
+
+    fn approve(&mut self, action: &crate::tools::Action, _danger: crate::tools::Danger) -> bool {
+        self.write(&format!(
+            "\n[approval declined — background job cannot prompt: {}]\n",
+            action.describe()
+        ));
+        false
+    }
+
+    fn approve_mcp(&mut self, name: &str, _summary: &str) -> bool {
+        self.write(&format!(
+            "\n[approval declined — background job cannot prompt for MCP tool {name}]\n"
+        ));
+        false
+    }
+
+    fn fork(&mut self, prefix: &str) -> Box<dyn UiSink> {
+        Box::new(JobUi {
+            state: Arc::clone(&self.state),
+            prefix: format!("{}[{prefix}] ", self.prefix),
+        })
+    }
+}
+
+/// One background sub-agent job owned by an Agent.
+pub struct AsyncJob {
+    pub id: String,
+    pub agent: String,
+    pub task: String,
+    pub cancel: Arc<AtomicBool>,
+    pub state: Arc<Mutex<JobShared>>,
+    /// Token usage already charged to the parent.
+    pub usage_applied: (u64, u64),
+    /// Whether report/undo/hooks have been reconciled into the parent.
+    pub result_applied: bool,
+    pub cancelling: bool,
+}
+
+impl AsyncJob {
+    pub fn status(&self) -> JobStatus {
+        self.state
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .status
+    }
+
+    pub fn log_snapshot(&self) -> String {
+        self.state
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .log
+            .clone()
+    }
+
+    pub fn result_clone(&self) -> Option<SubAgentResult> {
+        self.state
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .result
+            .clone()
+    }
+
+    pub fn is_finished(&self) -> bool {
+        self.status() != JobStatus::Running
+    }
+}
+
+static NEXT_JOB_ID: AtomicU64 = AtomicU64::new(1);
+
+/// Spawn one specialist on a dedicated OS thread with its own current-thread
+/// runtime. The job returns immediately; callers poll/cancel via `AsyncJob`.
+#[allow(clippy::too_many_arguments)]
+pub fn spawn_async_job(
+    client: ChatClient,
+    model: String,
+    cwd: PathBuf,
+    mode: ApprovalMode,
+    permissions: crate::permissions::Permissions,
+    sandbox: crate::config::Sandbox,
+    agent: String,
+    task: String,
+    budget: BudgetGuard,
+) -> AsyncJob {
+    let n = NEXT_JOB_ID.fetch_add(1, Ordering::Relaxed);
+    let id = format!("job_{n}");
+    let state = Arc::new(Mutex::new(JobShared::default()));
+    let cancel = Arc::new(AtomicBool::new(false));
+    let thread_state = Arc::clone(&state);
+    let thread_cancel = Arc::clone(&cancel);
+    let thread_agent = agent.clone();
+    let thread_task = task.clone();
+    let spawn_result = std::thread::Builder::new()
+        .name(format!("subagent-{n}"))
+        .spawn(move || {
+            let rt = match tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+            {
+                Ok(rt) => rt,
+                Err(e) => {
+                    let mut st = thread_state.lock().unwrap_or_else(|p| p.into_inner());
+                    st.status = JobStatus::Failed;
+                    push_job_log(&mut st.log, &format!("failed to start runtime: {e}\n"));
+                    return;
+                }
+            };
+            let ui = Box::new(JobUi {
+                state: Arc::clone(&thread_state),
+                prefix: String::new(),
+            });
+            let result = rt.block_on(run_sub_agent(
+                &client,
+                &model,
+                &cwd,
+                mode,
+                &permissions,
+                &sandbox,
+                &thread_agent,
+                &thread_task,
+                ui,
+                Some(thread_cancel.as_ref()),
+                budget,
+            ));
+            let status = if thread_cancel.load(Ordering::Relaxed) && !result.ok {
+                JobStatus::Cancelled
+            } else if result.ok {
+                JobStatus::Done
+            } else {
+                JobStatus::Failed
+            };
+            let mut st = thread_state.lock().unwrap_or_else(|p| p.into_inner());
+            st.status = status;
+            st.result = Some(result);
+        });
+    if let Err(e) = spawn_result {
+        let mut st = state.lock().unwrap_or_else(|p| p.into_inner());
+        st.status = JobStatus::Failed;
+        push_job_log(&mut st.log, &format!("failed to spawn background thread: {e}\n"));
+    }
+    AsyncJob {
+        id,
+        agent,
+        task,
+        cancel,
+        state,
+        usage_applied: (0, 0),
+        result_applied: false,
+        cancelling: false,
+    }
+}
+
 #[derive(Debug, Deserialize)]
 struct DelegateTaskArgs {
     agent: String,
@@ -309,6 +663,10 @@ fn sub_system_prompt(cwd: &std::path::Path, spec: &Role) -> String {
 /// charge the delegation against `[limits]` instead of treating it as free.
 #[derive(Debug, Default, Clone)]
 pub struct SubAgentResult {
+    /// Specialist name this result came from.
+    pub agent: String,
+    /// False when the sub-agent failed with an error/limit instead of finishing.
+    pub ok: bool,
     pub report: String,
     /// (prompt, completion) tokens, including the round that failed — a
     /// sub-agent that errors out still cost money.
@@ -316,6 +674,8 @@ pub struct SubAgentResult {
     /// Pre-images captured before each delegated write, so the parent can add
     /// them to `/undo` and run post-edit hooks/LSP on the touched files.
     pub mutations: Vec<Mutation>,
+    /// Files successfully written/edited by the sub-agent.
+    pub changed_files: Vec<PathBuf>,
 }
 
 #[derive(Debug, Clone)]
@@ -384,6 +744,7 @@ pub async fn run_sub_agent(
     cwd: &std::path::Path,
     mode: ApprovalMode,
     permissions: &crate::permissions::Permissions,
+    sandbox: &crate::config::Sandbox,
     spec_name: &str,
     task: &str,
     mut ui: Box<dyn UiSink>,
@@ -392,9 +753,12 @@ pub async fn run_sub_agent(
 ) -> SubAgentResult {
     let Some(spec) = find_role(spec_name) else {
         return SubAgentResult {
+            agent: spec_name.to_string(),
+            ok: false,
             report: format!("error: unknown agent '{spec_name}'"),
             usage: (0, 0),
             mutations: Vec::new(),
+            changed_files: Vec::new(),
         };
     };
     let messages = vec![
@@ -404,12 +768,14 @@ pub async fn run_sub_agent(
     // Accumulated across rounds; owned here so it survives an `Err` return.
     let mut usage = (0u64, 0u64);
     let mut mutations = Vec::new();
-    let report = match run_loop(
+    let mut changed_files = Vec::new();
+    let (report, ok) = match run_loop(
         client,
         model,
         cwd,
         mode,
         permissions,
+        sandbox,
         &spec,
         messages,
         &mut ui,
@@ -417,16 +783,20 @@ pub async fn run_sub_agent(
         &budget,
         cancel,
         &mut mutations,
+        &mut changed_files,
     )
     .await
     {
-        Ok(report) => report,
-        Err(e) => format!("[{spec_name} failed] {e:#}"),
+        Ok(report) => (report, true),
+        Err(e) => (format!("[{spec_name} failed] {e:#}"), false),
     };
     SubAgentResult {
+        agent: spec_name.to_string(),
+        ok,
         report,
         usage,
         mutations,
+        changed_files,
     }
 }
 
@@ -508,6 +878,7 @@ async fn run_loop(
     cwd: &std::path::Path,
     mode: ApprovalMode,
     permissions: &crate::permissions::Permissions,
+    sandbox: &crate::config::Sandbox,
     spec: &Role,
     mut messages: Vec<Message>,
     ui: &mut Box<dyn UiSink>,
@@ -515,6 +886,7 @@ async fn run_loop(
     budget: &BudgetGuard,
     cancel: Option<&std::sync::atomic::AtomicBool>,
     mutations: &mut Vec<Mutation>,
+    changed_files: &mut Vec<PathBuf>,
 ) -> anyhow::Result<String> {
     let tools = toolset_for(spec);
     for _round in 0..MAX_SUB_ROUNDS {
@@ -597,11 +969,39 @@ async fn run_loop(
                     let filter = |p: &std::path::Path| {
                         crate::agent::read_path_allowed(permissions, cwd, p)
                     };
-                    match action
-                        .perform_with_diff_filtered(cwd, cancel, Some(&filter))
-                        .await
-                    {
+                    let outcome = match &action {
+                        crate::tools::Action::RunCommand { command } => {
+                            crate::tools::run_shell_cancellable_with_sandbox(
+                                command, cwd, cancel, sandbox,
+                            )
+                            .await
+                            .map(|out| (out, Vec::new()))
+                        }
+                        crate::tools::Action::SemanticSearch { query, top_k } => {
+                            crate::semantic::search(
+                                client,
+                                cwd,
+                                query,
+                                *top_k,
+                                Some(&filter),
+                                cancel,
+                            )
+                            .await
+                            .map(|out| (out, Vec::new()))
+                        }
+                        _ => action
+                            .perform_with_diff_filtered(cwd, cancel, Some(&filter))
+                            .await,
+                    };
+                    match outcome {
                         Ok((out, files)) => {
+                            if action.mutates_files() {
+                                for p in crate::agent::mutation_paths(cwd, &action) {
+                                    if !changed_files.contains(&p) {
+                                        changed_files.push(p);
+                                    }
+                                }
+                            }
                             if !files.is_empty() {
                                 ui.on_event(AgentEvent::ToolEdit {
                                     name: format!("{}/{tool_name}", spec.name),
@@ -852,5 +1252,51 @@ mod tests {
             .unwrap();
         assert!(!enums.iter().any(|v| v == "coder"), "{enums:?}");
         assert!(enums.iter().any(|v| v == "planner"));
+    }
+
+    #[test]
+    fn async_job_schemas_filter_plan_roles_and_parse_ids() {
+        let defs = async_delegate_tool_defs(true);
+        let names: Vec<&str> = defs
+            .iter()
+            .map(|t| t.function.name.as_ref())
+            .collect();
+        assert_eq!(names, vec!["async_delegate", "poll_subagent", "cancel_subagent"]);
+        let raw = serde_json::to_value(&defs[0]).unwrap();
+        let enums = raw["function"]["parameters"]["properties"]["tasks"]["items"]["properties"]
+            ["agent"]["enum"]
+            .as_array()
+            .unwrap();
+        assert!(!enums.iter().any(|v| v == "coder"), "{enums:?}");
+        assert!(enums.iter().any(|v| v == "researcher"));
+
+        let all = serde_json::to_value(&async_delegate_tool_defs(false)[0]).unwrap();
+        let all_enums = all["function"]["parameters"]["properties"]["tasks"]["items"]["properties"]
+            ["agent"]["enum"]
+            .as_array()
+            .unwrap();
+        assert!(all_enums.iter().any(|v| v == "coder"));
+
+        assert_eq!(
+            parse_job_id(r#"{"job_id":" job_3 "}"#, "poll_subagent").unwrap(),
+            "job_3"
+        );
+        assert_eq!(
+            parse_job_id(r#"{"id":"job_4"}"#, "cancel_subagent").unwrap(),
+            "job_4"
+        );
+        assert!(parse_job_id(r#"{"job_id":"  "}"#, "poll_subagent").is_err());
+        assert!(parse_job_id("not json", "poll_subagent").is_err());
+    }
+
+    #[test]
+    fn job_log_trims_oldest_bytes_on_char_boundary() {
+        let mut log = String::new();
+        for i in 0..1000 {
+            push_job_log(&mut log, &format!("line-{i}-é\n"));
+        }
+        assert!(log.len() <= JOB_LOG_LIMIT + 64, "{}", log.len());
+        assert!(log.starts_with("[log trimmed]\n"), "{}", &log[..30]);
+        assert!(log.is_char_boundary(log.len()));
     }
 }

@@ -1486,6 +1486,57 @@ impl ChatClient {
         Ok(())
     }
 
+    /// Generate embeddings through the OpenAI-compatible `/embeddings`
+    /// endpoint. Providers without embeddings (built-in transports, some
+    /// routers) fail here; `semantic_search` falls back to lexical ranking.
+    pub async fn embed(&self, model: &str, inputs: &[String]) -> Result<Vec<Vec<f32>>> {
+        anyhow::ensure!(!inputs.is_empty(), "no inputs to embed");
+        if !matches!(self.kind.as_str(), "" | "openai") {
+            bail!(
+                "provider transport '{}' does not expose /embeddings",
+                self.kind
+            );
+        }
+        let url = self.endpoint("/embeddings");
+        let body = serde_json::json!({ "model": model, "input": inputs });
+        let resp = self
+            .send_with_retry(
+                || Ok(self.http.post(&url).headers(self.headers()?).json(&body)),
+                None,
+                None,
+            )
+            .await
+            .context("embeddings request failed")?;
+        let status = resp.status();
+        let text = resp.text().await.unwrap_or_default();
+        if !status.is_success() {
+            bail!(
+                "embeddings request failed ({status}): {}",
+                text.chars().take(300).collect::<String>()
+            );
+        }
+        #[derive(serde::Deserialize)]
+        struct EmbedData {
+            embedding: Vec<f32>,
+            #[serde(default)]
+            index: usize,
+        }
+        #[derive(serde::Deserialize)]
+        struct EmbedResp {
+            data: Vec<EmbedData>,
+        }
+        let mut parsed: EmbedResp =
+            serde_json::from_str(&text).context("parsing embeddings response")?;
+        parsed.data.sort_by_key(|d| d.index);
+        anyhow::ensure!(
+            parsed.data.len() == inputs.len(),
+            "embeddings response returned {} vectors for {} inputs",
+            parsed.data.len(),
+            inputs.len()
+        );
+        Ok(parsed.data.into_iter().map(|d| d.embedding).collect())
+    }
+
     /// Extract the provider's error message from an error response body.
     async fn parse_error_body(resp: reqwest::Response) -> String {
         let text = resp.text().await.unwrap_or_default();

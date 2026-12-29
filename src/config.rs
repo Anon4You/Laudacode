@@ -182,6 +182,21 @@ pub struct Network {
     pub insecure: Option<bool>,
 }
 
+/// Opt-in bubblewrap sandbox for shell tools (`[sandbox]`). Disabled by
+/// default; Linux only (`bwrap` on PATH). The workspace is always mounted
+/// read-write; these lists grant access to additional host paths.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct Sandbox {
+    #[serde(default)]
+    pub enabled: bool,
+    /// Extra host paths mounted read-only (e.g. toolchains, CA bundles).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub allow_read: Vec<String>,
+    /// Extra host paths mounted read-write (explicit policy override).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub allow_write: Vec<String>,
+}
+
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct Config {
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -236,6 +251,9 @@ pub struct Config {
     /// Provider HTTP transport tuning (`[network]`).
     #[serde(default, skip_serializing_if = "is_default_network")]
     pub network: Network,
+    /// Opt-in shell sandbox (`[sandbox]`).
+    #[serde(default, skip_serializing_if = "is_default_sandbox")]
+    pub sandbox: Sandbox,
 }
 
 fn is_default_hooks(h: &Hooks) -> bool {
@@ -252,6 +270,9 @@ fn is_default_logging(l: &Logging) -> bool {
 }
 fn is_default_network(n: &Network) -> bool {
     n.proxy.is_none() && n.ca_bundle.is_none() && n.insecure.is_none()
+}
+fn is_default_sandbox(s: &Sandbox) -> bool {
+    !s.enabled && s.allow_read.is_empty() && s.allow_write.is_empty()
 }
 
 /// Fully resolved provider settings ready for an API call.
@@ -782,6 +803,32 @@ mod tests {
             s.enabled,
             "an explicit-but-defaulted server came back disabled"
         );
+
+        std::fs::remove_dir_all(&dir).ok();
+        std::env::remove_var("LAUDACODE_CONFIG_DIR");
+    }
+
+    #[test]
+    fn sandbox_config_survives_a_save() {
+        let _g = env_lock();
+        let dir = std::env::temp_dir().join(format!("lc-sandbox-config-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        std::env::set_var("LAUDACODE_CONFIG_DIR", &dir);
+
+        let cfg = Config {
+            sandbox: Sandbox {
+                enabled: true,
+                allow_read: vec!["/usr/share/certs".into()],
+                allow_write: vec!["/tmp/build-cache".into()],
+            },
+            ..Default::default()
+        };
+        cfg.save().unwrap();
+
+        let back = Config::load().unwrap();
+        assert!(back.sandbox.enabled, "[sandbox] dropped on save");
+        assert_eq!(back.sandbox.allow_read, vec!["/usr/share/certs"]);
+        assert_eq!(back.sandbox.allow_write, vec!["/tmp/build-cache"]);
 
         std::fs::remove_dir_all(&dir).ok();
         std::env::remove_var("LAUDACODE_CONFIG_DIR");

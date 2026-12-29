@@ -41,13 +41,19 @@ laudacode exec "list the files in this directory"
 | `src/trust.rs`    | startup folder-trust gate; home/system/non-project prompts, saved in `trusted_folders` |
 | `src/provider`   | *(managed through `config.rs` + `repl.rs` helpers)*                   |
 | `src/api.rs`     | OpenAI-compatible chat client, SSE streaming, tool-call accumulation, vision multipart messages |
-| `src/agent.rs`   | agent loop (LLM ↔ tools), approval modes, system prompt, /compact     |
-| `src/tools.rs`   | tool schemas + execution: list_dir, read_file, write_file, edit_file, apply_patch, run_command, fetch_url, grep, glob, git, update_plan, start_process, poll_process, write_process, stop_process |
-| `src/processes.rs` | `ProcessManager`: long-lived processes across tool calls (pipes, own process group via setpgid, bounded 8 KiB output, stdin + EOF, 1 s stdin timeout, max 16, monotonic ids, group-kill on stop/drop) |
+| `src/agent.rs`   | agent loop (LLM ↔ tools), approval modes, system prompt, /compact, background job reconciliation |
+| `src/tools.rs`   | tool schemas + execution: list_dir, read_file, write_file, edit_file, apply_patch, run_command, fetch_url, grep, glob, find_symbol, outline_symbols, ast_query, semantic_search, browser_screenshot, browser_inspect, browser_action, git, gh_pr, memory, lsp, update_plan, process tools |
+| `src/processes.rs` | `ProcessManager`: long-lived processes across tool calls (pipes, own process group via setpgid, bounded 8 KiB output, stdin + EOF, 1 s stdin timeout, max 16, monotonic ids, group-kill on stop/drop, optional PTY and signals) |
+| `src/symbols.rs` | tree-sitter AST symbol extraction/outlines/queries with heuristic fallback |
+| `src/browser.rs` | headless screenshots (Playwright/Chromium/Firefox fallback) and Python Playwright DOM inspect/actions |
+| `src/semantic.rs` | embedding-backed semantic search with binary vector cache and lexical fallback |
+| `src/sandbox.rs` | opt-in bubblewrap command wrapper; explicit refusal off Linux/missing bwrap |
+| `src/memory.rs` | `.laudacode/memory.json` and project rules helpers |
+| `src/budget.rs` | token/cost budget guard and 75% context compaction threshold |
 | `src/lsp.rs`   | stdio LSP client (framing, document sync, diagnostics, definitions/references/symbols/hover), per-extension server registry |
 | `src/mcp.rs`   | stdio MCP client: JSON-RPC framing, `initialize` handshake, paged `tools/list`, `tools/call`, qualified `mcp__<server>__<tool>` names, per-server timeouts, notification/stderr capture, name-collision rejection |
 | `src/diff.rs`    | dependency-free unified-diff engine (colored edit previews everywhere) |
-| `src/agents.rs`  | specialist sub-agent registry (`delegate` tool) + concurrent sub-agent runner |
+| `src/agents.rs`  | specialist sub-agent registry (`delegate`), concurrent runner, background `async_delegate`/`poll_subagent`/`cancel_subagent` jobs |
 | `src/patch.rs`   | V4A patch parser/applier (`*** Begin Patch` format)                   |
 | `src/session.rs` | conversation persistence (~/.local/share/laudacode/sessions), resume by unique id |
 | `src/plugins.rs` | npm plugin store: global installs with `--ignore-scripts`, manifest/convention discovery, skill + command directories |
@@ -68,12 +74,22 @@ Precedence rules (do not break): **CLI flags > profile > env vars
 - Never commit real API keys — the `.gitignore` excludes local config files.
 - Shell commands execute via `sh -c`; classify danger in
   `tools::is_dangerous_command` before touching approval logic.
-- The `git` tool is local-only and allowlisted in three tiers
-  (`GIT_READ`/`GIT_WRITE`/`GIT_ALWAYS_ASK`); no `push`/`fetch`/`reset` —
-  those go through `run_command` so the shell detector still sees them.
-  `checkout`/`stash` are `Danger::High` and always ask, even in full-auto.
-  Git writes are excluded from `/undo` and post-edit hooks: which files they
-  touched is only knowable by diffing against HEAD.
+- The `git` tool is allowlisted in three tiers
+  (`GIT_READ`/`GIT_WRITE`/`GIT_ALWAYS_ASK`); `reset`, rebases and other history
+  rewrites still go through `run_command` so the shell detector sees them.
+  Remote `fetch`/`pull`/`push` take only validated argv tokens (never flags);
+  `pull`/`push` and `checkout`/`stash` are `Danger::High` and always ask, even
+  in full-auto. `gh_pr` runs `gh`/`glab` with argv and stays hidden for writes
+  in Plan mode. Git writes are excluded from `/undo` and post-edit hooks: which
+  files they touched is only knowable by diffing against HEAD.
+- `[sandbox]` is opt-in and Linux/`bwrap`-only; when enabled it wraps
+  `run_command`/`start_process`, mounts the workspace read-write and scrubs the
+  child environment. It must refuse loudly when unavailable, never silently run
+  unsandboxed; `proot` is not a security boundary.
+- Browser DOM/actions need Python Playwright and run each action in a fresh
+  page; semantic search falls back to lexical ranking when `/embeddings` fails;
+  async sub-agent jobs decline interactive approvals and are disabled under
+  `[limits]` ceilings until a shared budget guard exists.
 - Write containment is symlink-aware (`tools::contained_in_workspace*`);
   keep it that way when touching path handling.
 - Tool outputs are truncated (`MAX_TOOL_OUTPUT`) — respect those limits.
