@@ -578,6 +578,202 @@ fn key_hint(key: &str, label: &str) -> Vec<Span<'static>> {
     ]
 }
 
+/// Case-insensitive occurrence ranges as `(start_char, char_len)` in `text`.
+fn ci_text_matches(text: &str, query: &str) -> Vec<(usize, usize)> {
+    let q = query.to_lowercase();
+    if q.is_empty() {
+        return Vec::new();
+    }
+    let mut lower = String::new();
+    let mut map = Vec::new();
+    for (idx, ch) in text.chars().enumerate() {
+        for lc in ch.to_lowercase() {
+            lower.push(lc);
+            map.push(idx);
+        }
+    }
+    let len_lc = q.chars().count();
+    let mut out = Vec::new();
+    let mut from = 0usize;
+    while from < lower.len() {
+        let Some(pos) = lower[from..].find(&q) else {
+            break;
+        };
+        let b = from + pos;
+        let start_lc = lower[..b].chars().count();
+        if let (Some(&start), Some(&end)) = (map.get(start_lc), map.get(start_lc + len_lc - 1)) {
+            out.push((start, end + 1 - start));
+        }
+        from = b + q.len();
+    }
+    out
+}
+
+fn line_ci_matches(line: &Line, query: &str) -> Vec<(usize, usize)> {
+    let text: String = line.spans.iter().map(|s| s.content.as_ref()).collect();
+    ci_text_matches(&text, query)
+}
+
+/// Keep the tail of `s` within `w` display cells, prefixing `…` if cut.
+fn tail_to_width(s: &str, w: usize) -> String {
+    if UnicodeWidthStr::width(s) <= w {
+        return s.to_string();
+    }
+    if w == 0 {
+        return String::new();
+    }
+    if w == 1 {
+        return "…".to_string();
+    }
+    let mut kept: Vec<char> = Vec::new();
+    let mut used = 0usize;
+    for ch in s.chars().rev() {
+        let cw = UnicodeWidthChar::width(ch).unwrap_or(0);
+        if used + cw > w - 1 {
+            break;
+        }
+        used += cw;
+        kept.push(ch);
+    }
+    kept.push('…');
+    kept.iter().rev().collect()
+}
+
+/// Paint a search match range on one already-rendered transcript row.
+fn apply_search_highlight(
+    f: &mut Frame,
+    rect: Rect,
+    line: &Line,
+    start_char: usize,
+    len_chars: usize,
+    current: bool,
+) {
+    let t = crate::theme::get();
+    let (bg, fg) = if current {
+        (t.warning, t.overlay)
+    } else {
+        (t.surface, t.surface_fg)
+    };
+    let mut col = 0u16;
+    let mut start_col = None;
+    let mut end_col = 0u16;
+    for (ci, ch) in line
+        .spans
+        .iter()
+        .flat_map(|sp| sp.content.chars())
+        .enumerate()
+    {
+        let cw = UnicodeWidthChar::width(ch).unwrap_or(0) as u16;
+        if ci >= start_char && ci < start_char + len_chars {
+            if start_col.is_none() {
+                start_col = Some(col);
+            }
+            end_col = col + cw;
+        }
+        col += cw;
+    }
+    let Some(start_col) = start_col else {
+        return;
+    };
+    let x_from = rect.x + start_col;
+    let x_to = rect.x + end_col.min(rect.width);
+    for x in x_from..x_to {
+        if let Some(cell) = f.buffer_mut().cell_mut((x, rect.y)) {
+            cell.set_bg(bg).set_fg(fg);
+            cell.modifier.insert(Modifier::BOLD);
+        }
+    }
+}
+
+/// Full, wrapped details for the picker's selected row.
+fn picker_detail_lines(row: &PickerRow, width: usize) -> Vec<Line<'static>> {
+    let t = crate::theme::get();
+    let w = width.max(8);
+    let mut out = Vec::new();
+    for l in wrap_text(&row.label, w) {
+        out.push(Line::from(Span::styled(
+            format!(" {l}"),
+            Style::default()
+                .fg(t.surface_fg)
+                .add_modifier(Modifier::BOLD),
+        )));
+    }
+    if !row.detail.is_empty() {
+        for l in wrap_text(&row.detail, w) {
+            out.push(Line::from(Span::styled(
+                format!(" {l}"),
+                Style::default().fg(t.gray),
+            )));
+        }
+    }
+    if !row.badge.is_empty() {
+        for l in wrap_text(&row.badge, w) {
+            out.push(Line::from(Span::styled(
+                format!(" {l}"),
+                Style::default()
+                    .fg(t.accent)
+                    .add_modifier(Modifier::BOLD),
+            )));
+        }
+    }
+    out
+}
+
+/// Choose footer chips that fit `width`, dropping the count and labels first.
+fn picker_footer_chips(
+    width: usize,
+    count: usize,
+    detail_on: bool,
+) -> (bool, Vec<(&'static str, &'static str, Tap)>) {
+    let detail_label = if detail_on { "hide" } else { "detail" };
+    let specs: [(&'static str, &'static str, Tap); 4] = [
+        ("↑↓", "move", Tap::PickerMove),
+        ("enter", "select", Tap::PickerSelect),
+        ("tab", detail_label, Tap::PickerDetailToggle),
+        ("esc", "cancel", Tap::PickerCancel),
+    ];
+    let count_text = format!("{count} items");
+    let count_w = 1 + UnicodeWidthStr::width(count_text.as_str()) + 2;
+    let chip_w = |key: &str, label: &str| -> usize {
+        let kw = UnicodeWidthStr::width(key) + 2;
+        if label.is_empty() {
+            kw
+        } else {
+            kw + 1 + UnicodeWidthStr::width(label)
+        }
+    };
+    let layouts: [(bool, [bool; 4]); 6] = [
+        (true, [true, true, true, true]),
+        (false, [true, true, true, true]),
+        (false, [true, true, true, false]),
+        (false, [true, false, true, false]),
+        (false, [false, false, true, false]),
+        (false, [false, false, false, false]),
+    ];
+    let mut chosen = layouts[layouts.len() - 1];
+    for (include_count, labels) in layouts {
+        let mut total = if include_count { count_w } else { 0 };
+        for (i, (key, label, _)) in specs.iter().enumerate() {
+            if i > 0 {
+                total += 2;
+            }
+            let l = if labels[i] { *label } else { "" };
+            total += chip_w(key, l);
+        }
+        if total <= width {
+            chosen = (include_count, labels);
+            break;
+        }
+    }
+    let (include_count, labels) = chosen;
+    let chips = specs
+        .iter()
+        .enumerate()
+        .map(|(i, (key, label, tap))| (*key, if labels[i] { *label } else { "" }, tap.clone()))
+        .collect();
+    (include_count, chips)
+}
+
 /// Colored context/progress meter with rounded caps, e.g. `▏██████░░░░▕`.
 /// `pct` is 0-100; the fill color escalates to warning/danger as it grows.
 fn meter(pct: u64, slots: usize) -> Vec<Span<'static>> {
@@ -787,6 +983,19 @@ enum Tap {
     /// Toggle a transcript entry that has an expandable body (thought,
     /// command, tool result).
     ToggleEntry(usize),
+    /// Transcript search controls.
+    SearchPrev,
+    SearchNext,
+    SearchClose,
+    SearchBar,
+    /// Queued-prompt controls above the composer.
+    QueueEdit(usize),
+    QueueRemove(usize),
+    /// Picker footer controls and detail-pane toggle.
+    PickerMove,
+    PickerSelect,
+    PickerCancel,
+    PickerDetailToggle,
 }
 
 /// A modal picker over a list of strings (models, providers, ...).
@@ -874,6 +1083,28 @@ struct Picker {
     items: Vec<PickerRow>,
     selected: usize,
     filter: String,
+    /// None = auto-show the detail pane only when the selected row is cut.
+    detail: Option<bool>,
+    /// Whether the selected row was truncated on the last draw.
+    auto_detail: bool,
+    /// Height of the detail pane on the last draw (0 = hidden).
+    detail_h: u16,
+}
+
+/// One locally queued prompt, editable and removable until the current turn
+/// finishes and the worker goes idle.
+#[derive(Debug, Clone)]
+pub struct QueuedPrompt {
+    pub id: u64,
+    /// Original text shown in the queue row and prefilled when editing.
+    pub visible: String,
+    /// Expanded prompt sent to the worker when this item dispatches.
+    pub payload: String,
+}
+
+struct SearchState {
+    query: String,
+    current: usize,
 }
 
 /// One row in the slash-command popup (built-in or user-defined).
@@ -1204,6 +1435,13 @@ pub struct Tui {
     last_at_popup: Option<Rect>,
     /// Tappable regions registered by the most recent frame.
     tap_targets: Vec<(Rect, Tap)>,
+    /// Active transcript search, if any.
+    search: Option<SearchState>,
+    /// Prompts waiting for the current turn to finish.
+    queued: Vec<QueuedPrompt>,
+    next_queue_id: u64,
+    /// Queue item currently open in the edit modal; cleared by repl on submit.
+    pub pending_queue_edit: Option<u64>,
 }
 
 /// Identity + counters rendered in the wide-terminal side dashboard.
@@ -1295,6 +1533,7 @@ fn shorten_id(id: &str) -> String {
 /// here — that hand-maintained table is exactly how `/agents` went missing once.
 pub(crate) const SLASH_COMMANDS: &[(&str, &str)] = &[
     ("/help", "show all commands"),
+    ("/find", "search the transcript"),
     ("/model", "pick a model from any provider (alias of /models)"),
     ("/models", "pick a model from any provider · recent & free first"),
     (
@@ -1837,6 +2076,10 @@ impl Tui {
             last_slash_popup: None,
             last_at_popup: None,
             tap_targets: Vec::new(),
+            search: None,
+            queued: Vec::new(),
+            next_queue_id: 1,
+            pending_queue_edit: None,
         }
     }
 
@@ -2225,6 +2468,7 @@ impl Tui {
 
     /// Open the centered input dialog (API key, model id, …).
     pub fn open_input_modal(&mut self, modal: InputModal) {
+        self.pending_queue_edit = None;
         self.input_modal = Some(modal);
     }
 
@@ -2236,10 +2480,12 @@ impl Tui {
             KeyCode::Enter => {
                 let value = std::mem::take(&mut m.value);
                 self.input_modal = None;
+                // Leave pending_queue_edit set: repl consumes it on InputSubmit.
                 Action::InputSubmit(value)
             }
             KeyCode::Esc => {
                 self.input_modal = None;
+                self.pending_queue_edit = None;
                 Action::None
             }
             KeyCode::Backspace => {
@@ -2250,6 +2496,7 @@ impl Tui {
                 if key.modifiers.contains(KeyModifiers::CONTROL) {
                     if c == 'c' {
                         self.input_modal = None;
+                        self.pending_queue_edit = None;
                     }
                 } else {
                     m.value.push(c);
@@ -2258,6 +2505,219 @@ impl Tui {
             }
             _ => Action::None,
         }
+    }
+
+    // ---- transcript search ----
+
+    /// Open the transcript search bar, optionally prefilled.
+    pub fn open_search(&mut self, query: impl Into<String>) {
+        self.search = Some(SearchState {
+            query: query.into(),
+            current: 0,
+        });
+        self.search_jump();
+    }
+
+    pub fn close_search(&mut self) {
+        self.search = None;
+    }
+
+    #[cfg(test)]
+    pub fn active_search_query(&self) -> Option<&str> {
+        self.search.as_ref().map(|s| s.query.as_str())
+    }
+
+    fn search_matches(&self, query: &str) -> Vec<(usize, usize, usize)> {
+        if query.is_empty() {
+            return Vec::new();
+        }
+        let mut out = Vec::new();
+        for (row, line) in self.cached_lines.iter().enumerate() {
+            for (start, len) in line_ci_matches(line, query) {
+                out.push((row, start, len));
+            }
+        }
+        out
+    }
+
+    fn search_jump(&mut self) {
+        let Some(query) = self.search.as_ref().map(|s| s.query.clone()) else {
+            return;
+        };
+        let width = self
+            .last_transcript
+            .map(|r| r.width)
+            .unwrap_or(self.cache_width)
+            .max(20);
+        self.ensure_render_cache(width);
+        let matches = self.search_matches(&query);
+        if matches.is_empty() {
+            if let Some(s) = self.search.as_mut() {
+                s.current = 0;
+            }
+            return;
+        }
+        let current = self
+            .search
+            .as_ref()
+            .map(|s| s.current.min(matches.len() - 1))
+            .unwrap_or(0);
+        if let Some(s) = self.search.as_mut() {
+            s.current = current;
+        }
+        let (row, _, _) = matches[current];
+        let height = self
+            .last_transcript
+            .map(|r| r.height as usize)
+            .unwrap_or(20)
+            .max(1);
+        let total = self.cached_lines.len();
+        let max_scroll = total.saturating_sub(height);
+        let start = row.saturating_sub(height / 3).min(max_scroll);
+        self.scroll = max_scroll - start;
+        self.max_scroll = max_scroll;
+        self.view_top = start;
+        self.view_total = total;
+        self.unseen = false;
+    }
+
+    fn search_step(&mut self, forward: bool) {
+        let Some(query) = self.search.as_ref().map(|s| s.query.clone()) else {
+            return;
+        };
+        let total = self.search_matches(&query).len();
+        if total == 0 {
+            return;
+        }
+        if let Some(s) = self.search.as_mut() {
+            s.current = if forward {
+                (s.current + 1) % total
+            } else {
+                (s.current + total - 1) % total
+            };
+        }
+        self.search_jump();
+    }
+
+    fn on_search_key(&mut self, key: KeyEvent) -> Action {
+        match key.code {
+            KeyCode::Esc => self.close_search(),
+            KeyCode::Enter => self.search_step(!key.modifiers.contains(KeyModifiers::SHIFT)),
+            KeyCode::Down => self.search_step(true),
+            KeyCode::Up => self.search_step(false),
+            KeyCode::Backspace => {
+                if let Some(s) = self.search.as_mut() {
+                    s.query.pop();
+                    s.current = 0;
+                }
+                self.search_jump();
+            }
+            KeyCode::Char(c) if key.modifiers.contains(KeyModifiers::CONTROL) => match c {
+                'c' => self.close_search(),
+                'u' => {
+                    if let Some(s) = self.search.as_mut() {
+                        s.query.clear();
+                        s.current = 0;
+                    }
+                    self.search_jump();
+                }
+                _ => {}
+            },
+            KeyCode::Char(c) => {
+                if let Some(s) = self.search.as_mut() {
+                    s.query.push(c);
+                    s.current = 0;
+                }
+                self.search_jump();
+            }
+            _ => {}
+        }
+        Action::None
+    }
+
+    // ---- queued prompts ----
+
+    pub fn enqueue_prompt(&mut self, visible: String, payload: String) -> u64 {
+        let id = self.next_queue_id;
+        self.next_queue_id = self.next_queue_id.saturating_add(1);
+        self.queued.push(QueuedPrompt {
+            id,
+            visible,
+            payload,
+        });
+        id
+    }
+
+    pub fn pop_queued(&mut self) -> Option<QueuedPrompt> {
+        if self.queued.is_empty() {
+            None
+        } else {
+            Some(self.queued.remove(0))
+        }
+    }
+
+    pub fn remove_queued(&mut self, idx: usize) {
+        if idx >= self.queued.len() {
+            return;
+        }
+        let removed = self.queued.remove(idx);
+        if self.pending_queue_edit == Some(removed.id) {
+            self.pending_queue_edit = None;
+            self.input_modal = None;
+        }
+        self.set_status("queued prompt removed");
+    }
+
+    pub fn update_queued(&mut self, id: u64, visible: String, payload: String) -> bool {
+        if let Some(q) = self.queued.iter_mut().find(|q| q.id == id) {
+            q.visible = visible;
+            q.payload = payload;
+            true
+        } else {
+            false
+        }
+    }
+
+    pub fn has_queued(&self) -> bool {
+        !self.queued.is_empty()
+    }
+
+    #[cfg(test)]
+    pub fn queued_items(&self) -> &[QueuedPrompt] {
+        &self.queued
+    }
+
+    pub fn queued_len(&self) -> usize {
+        self.queued.len()
+    }
+
+    pub fn clear_queued(&mut self) {
+        if self
+            .pending_queue_edit
+            .is_some_and(|id| self.queued.iter().any(|q| q.id == id))
+        {
+            self.input_modal = None;
+        }
+        self.pending_queue_edit = None;
+        self.queued.clear();
+    }
+
+    pub fn queue_dispatch_allowed(&self) -> bool {
+        !self.modal_open() && self.pending_queue_edit.is_none()
+    }
+
+    fn edit_queued(&mut self, idx: usize) {
+        let Some(q) = self.queued.get(idx).cloned() else {
+            return;
+        };
+        let mut modal = InputModal::new(
+            "Edit queued prompt",
+            "Saved changes apply when the current turn finishes.\nEnter saves · Esc cancels.",
+            false,
+        );
+        modal.value = q.visible;
+        self.open_input_modal(modal);
+        self.pending_queue_edit = Some(q.id);
     }
 
     /// Composer height for the current input: grows line-by-line as the
@@ -2657,6 +3117,9 @@ impl Tui {
             items,
             selected: 0,
             filter: String::new(),
+            detail: None,
+            auto_detail: false,
+            detail_h: 0,
         };
         picker.selected = picker.first_selectable();
         self.picker = Some(picker);
@@ -3302,6 +3765,7 @@ impl Tui {
             ("esc", "interrupt"),
             ("↑↓", "history"),
             ("tab", "mode"),
+            ("ctrl+f", "find"),
             ("←→", "edit"),
             ("ctrl+o", "tools"),
             ("ctrl+b", "banner"),
@@ -3447,13 +3911,26 @@ impl Tui {
         );
         let has_compact = compact_h > 0;
 
-        let mut constraints = Vec::with_capacity(7);
+        let q_len = self.queued.len();
+        let q_shown = q_len.min(3);
+        let q_more = q_len.saturating_sub(q_shown);
+        let has_queue = q_len > 0;
+        let queue_rows = if has_queue {
+            q_shown + usize::from(q_more > 0)
+        } else {
+            0
+        };
+
+        let mut constraints = Vec::with_capacity(8);
         if has_header {
             constraints.push(Constraint::Length(header_rows));
         }
         constraints.push(Constraint::Min(1));
         if has_compact {
             constraints.push(Constraint::Length(compact_h));
+        }
+        if has_queue {
+            constraints.push(Constraint::Length(queue_rows as u16));
         }
         // Attachment chips (queued images) get their own row above the
         // composer so they never eat transcript space when absent.
@@ -3479,6 +3956,13 @@ impl Tui {
             let c = chunks[idx];
             idx += 1;
             Some(c)
+        } else {
+            None
+        };
+        let queue_area = if has_queue {
+            let q = chunks[idx];
+            idx += 1;
+            Some(q)
         } else {
             None
         };
@@ -3556,6 +4040,10 @@ impl Tui {
             );
         }
 
+        if let Some(q) = queue_area {
+            self.draw_queue(f, q);
+        }
+
         // Transcript
         let width = transcript_area.width.max(20);
         let key_changed = self.cache_width != width
@@ -3596,8 +4084,19 @@ impl Tui {
         self.view_top = start;
         self.view_total = total_lines;
 
+        let search_info = self.search.as_ref().map(|s| {
+            let matches = self.search_matches(&s.query);
+            let current = if matches.is_empty() {
+                None
+            } else {
+                Some(s.current.min(matches.len() - 1))
+            };
+            (matches, current)
+        });
+        let mut match_cursor = 0usize;
         for row in 0..height {
-            let Some(line) = self.cached_lines.get(start + row) else {
+            let idx = start + row;
+            let Some(line) = self.cached_lines.get(idx) else {
                 break;
             };
             let rect = Rect::new(
@@ -3607,9 +4106,26 @@ impl Tui {
                 1,
             );
             f.render_widget(line.clone(), rect);
+            if let Some((matches, current)) = &search_info {
+                while match_cursor < matches.len() && matches[match_cursor].0 < idx {
+                    match_cursor += 1;
+                }
+                while match_cursor < matches.len() && matches[match_cursor].0 == idx {
+                    let (_, start_char, len_chars) = matches[match_cursor];
+                    apply_search_highlight(
+                        f,
+                        rect,
+                        line,
+                        start_char,
+                        len_chars,
+                        *current == Some(match_cursor),
+                    );
+                    match_cursor += 1;
+                }
+            }
             // Thought blocks, live commands and tool results are tap-toggleable
             // anywhere on their rows.
-            if let Some((entry_idx, _)) = self.entry_at_row(start + row) {
+            if let Some((entry_idx, _)) = self.entry_at_row(idx) {
                 let toggles = matches!(
                     self.entries.get(entry_idx),
                     Some(
@@ -3780,49 +4296,53 @@ impl Tui {
         }
 
         // Slash-command + @-file suggestion popups, floating above the composer.
-        if self.pending_approval.is_none() {
+        if self.pending_approval.is_none() && self.search.is_none() {
             self.draw_slash_popup(f, area, composer_area);
             self.draw_at_popup(f, area, composer_area);
         }
 
-        // Hints strip under the composer — colored key-cap chips, trimmed to
-        // what fits so a narrow Termux window never clips awkwardly.
-        let mut hint_spans: Vec<Span<'static>> = vec![Span::raw(" ")];
-        let chips = Self::hint_chips(hints_area.width);
-        let mut chip_x = hints_area.x + 1; // leading space cell
-        for (i, (key, label)) in chips.iter().enumerate() {
-            if i > 0 {
-                hint_spans.push(Span::styled("  ", Style::default()));
-                chip_x += 2;
-            }
-            let start = chip_x;
-            let key_w = UnicodeWidthStr::width(*key) as u16;
-            let label_w = if label.is_empty() {
-                0
-            } else {
-                1 + UnicodeWidthStr::width(*label) as u16
-            };
-            // Each chip is independently tappable.
-            let cw = key_w + label_w;
-            if cw > 0 && start + cw <= hints_area.x + hints_area.width {
-                self.tap_targets
-                    .push((Rect::new(start, hints_area.y, cw, 1), Tap::HintChip(i)));
-            }
-            chip_x += cw;
-            hint_spans.push(Span::styled(
-                (*key).to_string(),
-                Style::default()
-                    .fg(crate::theme::get().hint_key)
-                    .add_modifier(Modifier::BOLD),
-            ));
-            if !label.is_empty() {
+        // Hints strip under the composer — the search bar replaces it while
+        // searching, otherwise colored key-cap chips trimmed to what fits.
+        if self.search.is_some() {
+            self.draw_search_bar(f, hints_area);
+        } else {
+            let mut hint_spans: Vec<Span<'static>> = vec![Span::raw(" ")];
+            let chips = Self::hint_chips(hints_area.width);
+            let mut chip_x = hints_area.x + 1; // leading space cell
+            for (i, (key, label)) in chips.iter().enumerate() {
+                if i > 0 {
+                    hint_spans.push(Span::styled("  ", Style::default()));
+                    chip_x += 2;
+                }
+                let start = chip_x;
+                let key_w = UnicodeWidthStr::width(*key) as u16;
+                let label_w = if label.is_empty() {
+                    0
+                } else {
+                    1 + UnicodeWidthStr::width(*label) as u16
+                };
+                // Each chip is independently tappable.
+                let cw = key_w + label_w;
+                if cw > 0 && start + cw <= hints_area.x + hints_area.width {
+                    self.tap_targets
+                        .push((Rect::new(start, hints_area.y, cw, 1), Tap::HintChip(i)));
+                }
+                chip_x += cw;
                 hint_spans.push(Span::styled(
-                    format!(" {label}"),
-                    Style::default().fg(crate::theme::get().hint_text),
+                    (*key).to_string(),
+                    Style::default()
+                        .fg(crate::theme::get().hint_key)
+                        .add_modifier(Modifier::BOLD),
                 ));
+                if !label.is_empty() {
+                    hint_spans.push(Span::styled(
+                        format!(" {label}"),
+                        Style::default().fg(crate::theme::get().hint_text),
+                    ));
+                }
             }
+            f.render_widget(Paragraph::new(Line::from(hint_spans)), hints_area);
         }
-        f.render_widget(Paragraph::new(Line::from(hint_spans)), hints_area);
 
         // Footer: brand + mode chip + activity on the left; context meter +
         // subtitle right-aligned in a second column.
@@ -3949,6 +4469,224 @@ impl Tui {
         // stays visible behind them.
         if self.info_window.is_some() {
             self.draw_info_window(f, area);
+        }
+    }
+
+    /// Queued prompts above the composer, each with tappable edit/remove
+    /// controls.
+    fn draw_queue(&mut self, f: &mut Frame, area: Rect) {
+        let t = crate::theme::get();
+        let items: Vec<QueuedPrompt> = self.queued.iter().take(3).cloned().collect();
+        let more = self.queued.len().saturating_sub(items.len());
+        for (i, q) in items.iter().enumerate() {
+            let y = area.y + i as u16;
+            if y >= area.bottom() {
+                break;
+            }
+            let rect = Rect::new(area.x, y, area.width, 1);
+            let labeled = area.width >= 34;
+            let edit_label = if labeled { "✎ edit" } else { "✎" };
+            let remove_label = if labeled { "× remove" } else { "×" };
+            let edit_w = UnicodeWidthStr::width(edit_label) as u16;
+            let remove_w = UnicodeWidthStr::width(remove_label) as u16;
+            let gap = 2u16;
+            let ctrl_w = edit_w + gap + remove_w;
+            let ctrl_x = rect.right().saturating_sub(ctrl_w);
+            let left_w = ctrl_x.saturating_sub(rect.x);
+            let prefix = " ⏳ ";
+            let pw = UnicodeWidthStr::width(prefix);
+            let max_txt = (left_w as usize).saturating_sub(pw);
+            let line = q.visible.replace('\n', " ⏎ ");
+            let shown = if max_txt > 0 {
+                Self::truncate_to(line, max_txt)
+            } else {
+                String::new()
+            };
+            let left_rect = Rect::new(rect.x, y, left_w, 1);
+            f.render_widget(
+                Paragraph::new(Line::from(vec![
+                    Span::styled(
+                        prefix,
+                        Style::default()
+                            .fg(t.warning)
+                            .add_modifier(Modifier::BOLD),
+                    ),
+                    Span::styled(shown, Style::default().fg(t.text)),
+                ])),
+                left_rect,
+            );
+            if left_w > 0 {
+                self.tap_targets.push((left_rect, Tap::QueueEdit(i)));
+            }
+            if ctrl_w > 0 {
+                let ctrl_rect = Rect::new(ctrl_x, y, ctrl_w.min(rect.right().saturating_sub(ctrl_x)), 1);
+                f.render_widget(
+                    Paragraph::new(Line::from(vec![
+                        Span::styled(
+                            edit_label,
+                            Style::default()
+                                .fg(t.accent2)
+                                .add_modifier(Modifier::BOLD),
+                        ),
+                        Span::styled(" ".repeat(gap as usize), Style::default()),
+                        Span::styled(
+                            remove_label,
+                            Style::default().fg(t.error).add_modifier(Modifier::BOLD),
+                        ),
+                    ])),
+                    ctrl_rect,
+                );
+                let edit_rect = Rect::new(ctrl_x, y, edit_w, 1);
+                let remove_rect = Rect::new(ctrl_x + edit_w + gap, y, remove_w, 1);
+                if edit_rect.right() <= rect.right() {
+                    self.tap_targets.push((edit_rect, Tap::QueueEdit(i)));
+                }
+                if remove_rect.right() <= rect.right() {
+                    self.tap_targets.push((remove_rect, Tap::QueueRemove(i)));
+                }
+            }
+        }
+        if more > 0 {
+            let y = area.y + items.len() as u16;
+            if y < area.bottom() {
+                f.render_widget(
+                    Paragraph::new(Line::from(Span::styled(
+                        format!(" … +{more} more queued"),
+                        Style::default().fg(t.dim),
+                    ))),
+                    Rect::new(area.x, y, area.width, 1),
+                );
+            }
+        }
+    }
+
+    /// Search bar shown in place of the key-hint strip while searching.
+    fn draw_search_bar(&mut self, f: &mut Frame, area: Rect) {
+        let Some(query) = self.search.as_ref().map(|s| s.query.clone()) else {
+            return;
+        };
+        let theme = crate::theme::get();
+        let matches = self.search_matches(&query);
+        let total = matches.len();
+        let current = self
+            .search
+            .as_ref()
+            .map(|s| s.current.min(total.saturating_sub(1)))
+            .unwrap_or(0);
+        let count = if total == 0 {
+            "0/0".to_string()
+        } else {
+            format!("{}/{}", current + 1, total)
+        };
+        let labeled = area.width >= 52;
+        let controls: [(&str, &str, Tap); 3] = if labeled {
+            [
+                ("↑", "prev", Tap::SearchPrev),
+                ("↓", "next", Tap::SearchNext),
+                ("esc", "close", Tap::SearchClose),
+            ]
+        } else {
+            [
+                ("↑", "", Tap::SearchPrev),
+                ("↓", "", Tap::SearchNext),
+                ("esc", "", Tap::SearchClose),
+            ]
+        };
+        let cw = |k: &str, l: &str| -> u16 {
+            let mut w = UnicodeWidthStr::width(k) as u16;
+            if !l.is_empty() {
+                w += 1 + UnicodeWidthStr::width(l) as u16;
+            }
+            w
+        };
+        let seps = 2u16 * ((controls.len() as u16).saturating_sub(1));
+        let ctrl_w = controls
+            .iter()
+            .map(|(k, l, _)| cw(k, l))
+            .sum::<u16>()
+            .saturating_add(seps)
+            .min(area.width.saturating_sub(1));
+        let left_w = area.width.saturating_sub(ctrl_w);
+        if left_w > 0 {
+            let left_rect = Rect::new(area.x, area.y, left_w, 1);
+            self.tap_targets.push((left_rect, Tap::SearchBar));
+            let prefix = " find ";
+            let prefix_w = UnicodeWidthStr::width(prefix);
+            let count_str = format!(" {count}");
+            let count_w = UnicodeWidthStr::width(count_str.as_str());
+            let fixed = prefix_w + 1 + count_w;
+            let q_avail = (left_w as usize).saturating_sub(fixed);
+            let mut spans = vec![Span::styled(
+                prefix,
+                Style::default()
+                    .bg(theme.surface)
+                    .fg(theme.hint_key)
+                    .add_modifier(Modifier::BOLD),
+            )];
+            if query.is_empty() {
+                if q_avail > 0 {
+                    spans.push(Span::styled(
+                        Self::truncate_to("type to search".to_string(), q_avail),
+                        Style::default().fg(theme.dim).add_modifier(Modifier::ITALIC),
+                    ));
+                }
+            } else {
+                spans.push(Span::styled(
+                    tail_to_width(&query, q_avail),
+                    Style::default()
+                        .fg(theme.surface_fg)
+                        .add_modifier(Modifier::BOLD),
+                ));
+            }
+            spans.push(Span::styled(
+                "█",
+                Style::default()
+                    .fg(theme.accent2)
+                    .add_modifier(Modifier::BOLD),
+            ));
+            spans.push(Span::styled(count_str, Style::default().fg(theme.dim)));
+            f.render_widget(Paragraph::new(Line::from(spans)), left_rect);
+        }
+        if ctrl_w > 0 {
+            let mut spans = Vec::new();
+            let mut x = area.right().saturating_sub(ctrl_w);
+            for (i, (key, label, tap)) in controls.iter().enumerate() {
+                if i > 0 {
+                    spans.push(Span::raw("  "));
+                    x += 2;
+                }
+                let w = cw(key, label);
+                let start = x;
+                spans.push(Span::styled(
+                    (*key).to_string(),
+                    Style::default()
+                        .fg(theme.hint_key)
+                        .add_modifier(Modifier::BOLD),
+                ));
+                if !label.is_empty() {
+                    spans.push(Span::styled(
+                        format!(" {label}"),
+                        Style::default().fg(theme.hint_text),
+                    ));
+                }
+                if start < area.right() {
+                    let rw = (start + w).min(area.right()).saturating_sub(start);
+                    if rw > 0 {
+                        self.tap_targets
+                            .push((Rect::new(start, area.y, rw, 1), tap.clone()));
+                    }
+                }
+                x += w;
+            }
+            f.render_widget(
+                Paragraph::new(Line::from(spans)),
+                Rect::new(
+                    area.right().saturating_sub(ctrl_w),
+                    area.y,
+                    ctrl_w,
+                    1,
+                ),
+            );
         }
     }
 
@@ -4846,10 +5584,52 @@ impl Tui {
         // Bottom sheet: content-sized, capped width, anchored to the bottom
         // edge so the rest of the screen stays quiet above it.
         let width = area.width.min(78);
-        let visible = idxs
-            .len()
-            .clamp(1, area.height.saturating_sub(6).max(1) as usize);
-        let height = (visible as u16 + 4).min(area.height);
+        let inner_w = width.saturating_sub(2);
+        let marker_w = 3usize;
+        let scrollbar_w = 1usize;
+        let badge_w: usize = idxs
+            .iter()
+            .filter_map(|i| p.items.get(*i))
+            .map(|r| r.badge.chars().count())
+            .max()
+            .unwrap_or(0);
+        // +1 for a guaranteed gap, so a chip never butts against the text.
+        let chip_w = if badge_w > 0 { badge_w + 1 } else { 0 };
+        let text_avail = (inner_w as usize).saturating_sub(marker_w + scrollbar_w + chip_w);
+        // The label wins ties but never eats the whole row — a provider with
+        // a very long name must still show where it points.
+        let label_cap = (text_avail / 2).max(8);
+        let sel_row = p.selected_row(&idxs).cloned();
+        let cut = sel_row
+            .as_ref()
+            .map(|row| {
+                let label_cut = UnicodeWidthStr::width(row.label.as_str()) > label_cap;
+                let used = UnicodeWidthStr::width(
+                    Self::truncate_to(row.label.clone(), label_cap).as_str(),
+                );
+                let det_budget =
+                    text_avail.saturating_sub(used + 2 + usize::from(!row.badge.is_empty()));
+                let detail_cut = !row.detail.is_empty()
+                    && (det_budget <= 1
+                        || UnicodeWidthStr::width(row.detail.as_str()) > det_budget);
+                label_cut || detail_cut
+            })
+            .unwrap_or(false);
+        p.auto_detail = cut;
+        let want_detail = p.detail.unwrap_or(cut);
+        let detail_lines: Vec<Line<'static>> = if want_detail {
+            sel_row
+                .as_ref()
+                .map(|row| picker_detail_lines(row, inner_w.saturating_sub(1) as usize))
+                .unwrap_or_default()
+        } else {
+            Vec::new()
+        };
+        let max_detail = area.height.saturating_sub(5) as usize;
+        let detail_h = detail_lines.len().min(max_detail);
+        let max_visible = (area.height.saturating_sub(6 + detail_h as u16)).max(1) as usize;
+        let visible = idxs.len().clamp(1, max_visible);
+        let height = (visible as u16 + 4 + detail_h as u16).min(area.height);
         let rect = Rect {
             x: area.x + area.width.saturating_sub(width) / 2,
             y: area.bottom().saturating_sub(height),
@@ -4857,6 +5637,7 @@ impl Tui {
             height,
         };
         self.last_picker = Some(rect);
+        p.detail_h = detail_h as u16;
         let block = panel(
             Some(Line::from(vec![
                 Span::styled("◇ ", Style::default().fg(theme.accent)),
@@ -4874,15 +5655,17 @@ impl Tui {
         f.render_widget(Clear, rect);
         f.render_widget(block, rect);
         if inner.height == 0 || inner.width == 0 {
+            p.detail_h = 0;
             return;
         }
 
-        let rows = Layout::vertical([
-            Constraint::Length(1),
-            Constraint::Min(1),
-            Constraint::Length(1),
-        ])
-        .split(inner);
+        let mut rows_v: Vec<Constraint> = vec![Constraint::Length(1), Constraint::Min(1)];
+        if detail_h > 0 {
+            rows_v.push(Constraint::Length(detail_h as u16));
+        }
+        rows_v.push(Constraint::Length(1));
+        let rows = Layout::vertical(rows_v).split(inner);
+        let footer_idx = rows.len() - 1;
 
         f.render_widget(
             Paragraph::new(Line::from(vec![
@@ -4896,27 +5679,6 @@ impl Tui {
         let sel_pos = idxs.iter().position(|i| *i == p.selected).unwrap_or(0);
         let start = sel_pos.saturating_sub(max / 2);
         let sel_style = selection_style();
-        // Budget for the row text: one leading space plus the scrollbar column.
-        // Without this a long item (a provider base URL, an agent description)
-        // was sliced at the panel edge, cutting mid-word with no sign that
-        // anything was lost.
-        // Width budget, left to right: selection marker, scrollbar, badge
-        // chip, then the text. Getting this wrong silently clips the badge,
-        // which is the one part of the row that carries meaning.
-        let marker_w = 3usize;
-        let scrollbar_w = 1usize;
-        let badge_w: usize = idxs
-            .iter()
-            .filter_map(|i| p.items.get(*i))
-            .map(|r| r.badge.chars().count())
-            .max()
-            .unwrap_or(0);
-        // +1 for a guaranteed gap, so a chip never butts against the text.
-        let chip_w = if badge_w > 0 { badge_w + 1 } else { 0 };
-        let text_avail = (rows[1].width as usize).saturating_sub(marker_w + scrollbar_w + chip_w);
-        // The label wins ties but never eats the whole row — a provider with
-        // a very long name must still show where it points.
-        let label_cap = (text_avail / 2).max(8);
         let mut items: Vec<ListItem> = idxs
             .iter()
             .skip(start)
@@ -4995,22 +5757,67 @@ impl Tui {
                 &mut sb,
             );
         }
+        if detail_h > 0 {
+            let detail_rect = rows[2];
+            let mut shown: Vec<Line<'static>> =
+                detail_lines.iter().take(detail_h).cloned().collect();
+            if detail_lines.len() > detail_h {
+                if let Some(last) = shown.last_mut() {
+                    *last = Line::from(Span::styled(
+                        " …",
+                        Style::default().fg(crate::theme::get().dim),
+                    ));
+                }
+            }
+            f.render_widget(
+                Paragraph::new(shown).style(Style::default().bg(theme.surface)),
+                detail_rect,
+            );
+            self.tap_targets
+                .push((detail_rect, Tap::PickerDetailToggle));
+        }
 
         let count = idxs.len();
-        let mut hints: Vec<Span> = vec![Span::styled(
-            format!(" {count} items  "),
-            Style::default().fg(theme.dim),
-        )];
-        for (i, (key, label)) in [("↑↓", "move"), ("enter", "select"), ("esc", "cancel")]
-            .iter()
-            .enumerate()
-        {
+        let detail_on = detail_h > 0;
+        let (include_count, chips) =
+            picker_footer_chips(inner.width as usize, count, detail_on);
+        let footer = rows[footer_idx];
+        let mut hints: Vec<Span> = Vec::new();
+        let mut x = footer.x;
+        let count_w = 1 + UnicodeWidthStr::width(format!("{count} items").as_str()) + 2;
+        if include_count {
+            hints.push(Span::styled(
+                format!(" {count} items  "),
+                Style::default().fg(theme.dim),
+            ));
+            x += count_w as u16;
+        }
+        let chip_w = |key: &str, label: &str| -> u16 {
+            let kw = UnicodeWidthStr::width(key) as u16 + 2;
+            if label.is_empty() {
+                kw
+            } else {
+                kw + 1 + UnicodeWidthStr::width(label) as u16
+            }
+        };
+        for (i, (key, label, tap)) in chips.iter().enumerate() {
             if i > 0 {
                 hints.push(Span::styled("  ", Style::default()));
+                x += 2;
             }
+            let w = chip_w(key, label);
+            let start_x = x;
             hints.extend(key_hint(key, label));
+            if w > 0 && start_x < footer.right() {
+                let rw = (start_x + w).min(footer.right()).saturating_sub(start_x);
+                if rw > 0 {
+                    self.tap_targets
+                        .push((Rect::new(start_x, footer.y, rw, 1), tap.clone()));
+                }
+            }
+            x += w;
         }
-        f.render_widget(Paragraph::new(Line::from(hints)), rows[2]);
+        f.render_widget(Paragraph::new(Line::from(hints)), footer);
     }
 
     /// Handle one terminal event. Returns the action the host should take.
@@ -5106,6 +5913,10 @@ impl Tui {
 
         if self.picker.is_some() {
             return self.on_picker_key(key);
+        }
+
+        if self.search.is_some() {
+            return self.on_search_key(key);
         }
 
         // @-file mention autocomplete takes over navigation keys while open.
@@ -5227,6 +6038,10 @@ impl Tui {
                             Action::None
                         }
                         'b' => Action::ToggleBanner,
+                        'f' => {
+                            self.open_search("");
+                            Action::None
+                        }
                         'o' => {
                             self.expanded = !self.expanded;
                             self.set_status(if self.expanded {
@@ -5274,9 +6089,11 @@ impl Tui {
 ←/→ move caret · ctrl+←/→ word · home/end line\n\
 ctrl+a/e start/end · ctrl+u/k/w delete line/after/word\n\
 ctrl+o expand tool output and thinking\n\
+ctrl+f search transcript · /find query\n\
 ctrl+b banner · tab cycle mode · esc interrupt / clear\n\
 pageup/pagedown scroll transcript · mouse wheel scrolls\n\
 drag to select text, ctrl+c copies, esc clears\n\
+queued prompts: tap edit or remove above the composer\n\
 ? this help",
                     );
                     Action::None
@@ -5592,6 +6409,7 @@ drag to select text, ctrl+c copies, esc clears\n\
             // Cancel the input modal without submitting.
             Tap::InputCancel => {
                 self.input_modal = None;
+                self.pending_queue_edit = None;
                 Some(Action::None)
             }
             // Floating suggestion popups: row taps complete the entry; the
@@ -5602,7 +6420,63 @@ drag to select text, ctrl+c copies, esc clears\n\
                 self.toggle_entry(idx);
                 Some(Action::None)
             }
+            Tap::SearchPrev => {
+                self.search_step(false);
+                Some(Action::None)
+            }
+            Tap::SearchNext => {
+                self.search_step(true);
+                Some(Action::None)
+            }
+            Tap::SearchClose => {
+                self.close_search();
+                Some(Action::None)
+            }
+            Tap::SearchBar => Some(Action::None),
+            Tap::QueueEdit(idx) => {
+                self.edit_queued(idx);
+                Some(Action::None)
+            }
+            Tap::QueueRemove(idx) => {
+                self.remove_queued(idx);
+                Some(Action::None)
+            }
+            Tap::PickerMove => {
+                if let Some(p) = self.picker.as_mut() {
+                    p.move_selection(false);
+                }
+                Some(Action::None)
+            }
+            Tap::PickerSelect => Some(self.confirm_picker_selection()),
+            Tap::PickerCancel => {
+                self.picker = None;
+                Some(Action::None)
+            }
+            Tap::PickerDetailToggle => {
+                self.toggle_picker_detail();
+                Some(Action::None)
+            }
         }
+    }
+
+    fn toggle_picker_detail(&mut self) {
+        if let Some(p) = self.picker.as_mut() {
+            let shown = p.detail.unwrap_or(p.auto_detail);
+            p.detail = Some(!shown);
+        }
+    }
+
+    fn confirm_picker_selection(&mut self) -> Action {
+        let Some(p) = self.picker.as_mut() else {
+            return Action::None;
+        };
+        let idxs = p.filtered();
+        let Some(chosen) = p.selected_row(&idxs).cloned() else {
+            return Action::None;
+        };
+        let title = p.title.clone().to_lowercase();
+        self.picker = None;
+        Action::OpenSlash(format!("{title}:{}", chosen.to_wire()))
     }
 
     /// Answer the open approval request. Every path must clear it: a request
@@ -5633,6 +6507,10 @@ drag to select text, ctrl+c copies, esc clears\n\
             "tab" => Some(Action::CycleMode),
             "ctrl+b" => {
                 self.toggle_banner();
+                Some(Action::None)
+            }
+            "ctrl+f" => {
+                self.open_search("");
                 Some(Action::None)
             }
             "ctrl+o" => {
@@ -5708,9 +6586,11 @@ drag to select text, ctrl+c copies, esc clears\n\
             if idxs.is_empty() {
                 return None;
             }
-            // Border(2) + filter row(1) + footer row(1) leave height - 4
-            // item rows, matching draw_picker.
-            let max = area.height.saturating_sub(4) as usize;
+            // Border(2) + filter row(1) + footer row(1) + detail pane leave
+            // the remaining rows for items, matching draw_picker.
+            let max = area
+                .height
+                .saturating_sub(4 + p.detail_h) as usize;
             if max == 0 {
                 return None;
             }
@@ -5780,6 +6660,10 @@ drag to select text, ctrl+c copies, esc clears\n\
                 }
                 KeyCode::Up => p.move_selection(true),
                 KeyCode::Down => p.move_selection(false),
+                KeyCode::Tab => {
+                    let shown = p.detail.unwrap_or(p.auto_detail);
+                    p.detail = Some(!shown);
+                }
                 KeyCode::Backspace => {
                     p.filter.pop();
                 }
@@ -8650,5 +9534,326 @@ rejects the handshake."
             &t.entries[0],
             Entry::ToolResult { expanded: true, .. }
         ));
+    }
+
+    #[test]
+    fn search_finds_navigates_and_closes() {
+        use ratatui::backend::TestBackend;
+        let mut t = Tui::new();
+        t.push(Entry::Info("alpha needle one".into()));
+        t.push(Entry::Info("gamma NEEDLE two".into()));
+        let mut terminal = ratatui::Terminal::new(TestBackend::new(60, 20)).unwrap();
+        terminal.draw(|f| t.draw(f)).unwrap();
+        t.on_key(key(KeyCode::Char('f'), KeyModifiers::CONTROL));
+        assert_eq!(t.active_search_query(), Some(""));
+        for ch in "needle".chars() {
+            t.on_key(key(KeyCode::Char(ch), KeyModifiers::NONE));
+        }
+        assert_eq!(t.active_search_query(), Some("needle"));
+        assert_eq!(t.search_matches("needle").len(), 2);
+        t.on_key(key(KeyCode::Enter, KeyModifiers::NONE));
+        assert_eq!(t.search.as_ref().unwrap().current, 1);
+        t.on_key(key(KeyCode::Enter, KeyModifiers::SHIFT));
+        assert_eq!(t.search.as_ref().unwrap().current, 0);
+        t.on_key(key(KeyCode::Down, KeyModifiers::NONE));
+        assert_eq!(t.search.as_ref().unwrap().current, 1);
+        t.on_key(key(KeyCode::Up, KeyModifiers::NONE));
+        assert_eq!(t.search.as_ref().unwrap().current, 0);
+        t.on_key(key(KeyCode::Esc, KeyModifiers::NONE));
+        assert!(t.search.is_none());
+        t.on_key(key(KeyCode::Char('x'), KeyModifiers::NONE));
+        assert_eq!(t.input, "x");
+    }
+
+    #[test]
+    fn search_highlights_match_and_jumps_offscreen() {
+        use ratatui::backend::TestBackend;
+        let mut t = Tui::new();
+        t.toggle_banner();
+        for i in 0..60 {
+            t.push(Entry::Info(format!("row {i} needle marker")));
+        }
+        let mut terminal = ratatui::Terminal::new(TestBackend::new(60, 14)).unwrap();
+        terminal.draw(|f| t.draw(f)).unwrap();
+        let height = t.last_transcript.unwrap().height as usize;
+        t.open_search("row 5 needle");
+        terminal.draw(|f| t.draw(f)).unwrap();
+        let row = t.search_matches("row 5 needle")[0].0;
+        assert!(
+            row >= t.view_top && row < t.view_top + height,
+            "match row {row} must be visible in {}..{}",
+            t.view_top,
+            t.view_top + height
+        );
+        let buf = terminal.backend().buffer();
+        let warn = crate::theme::get().warning;
+        assert!(
+            (0..buf.area.height)
+                .any(|y| (0..buf.area.width).any(|x| buf.cell((x, y)).map(|c| c.bg) == Some(warn))),
+            "current match must be highlighted"
+        );
+    }
+
+    #[test]
+    fn search_bar_controls_are_tappable() {
+        use ratatui::backend::TestBackend;
+        let mut t = Tui::new();
+        t.push(Entry::Info("needle one needle two".into()));
+        t.open_search("needle");
+        let mut terminal = ratatui::Terminal::new(TestBackend::new(60, 16)).unwrap();
+        terminal.draw(|f| t.draw(f)).unwrap();
+        let next = t
+            .tap_targets
+            .iter()
+            .find(|(_, tap)| matches!(tap, Tap::SearchNext))
+            .map(|(r, _)| *r)
+            .expect("next control must be tappable");
+        t.on_mouse(mouse(MouseEventKind::Up(MouseButton::Left), next.x + 1, next.y));
+        assert_eq!(t.search.as_ref().unwrap().current, 1);
+        terminal.draw(|f| t.draw(f)).unwrap();
+        let prev = t
+            .tap_targets
+            .iter()
+            .find(|(_, tap)| matches!(tap, Tap::SearchPrev))
+            .map(|(r, _)| *r)
+            .expect("prev control must be tappable");
+        t.on_mouse(mouse(MouseEventKind::Up(MouseButton::Left), prev.x + 1, prev.y));
+        assert_eq!(t.search.as_ref().unwrap().current, 0);
+        terminal.draw(|f| t.draw(f)).unwrap();
+        let close = t
+            .tap_targets
+            .iter()
+            .find(|(_, tap)| matches!(tap, Tap::SearchClose))
+            .map(|(r, _)| *r)
+            .expect("close control must be tappable");
+        t.on_mouse(mouse(MouseEventKind::Up(MouseButton::Left), close.x + 1, close.y));
+        assert!(t.search.is_none());
+    }
+
+    #[test]
+    fn queued_prompts_edit_remove_and_clear() {
+        let mut t = Tui::new();
+        let a = t.enqueue_prompt("first".into(), "first-expanded".into());
+        let b = t.enqueue_prompt("second".into(), "second-expanded".into());
+        assert_eq!(t.queued_len(), 2);
+        // Edit modal prefills the row; cancelling leaves the queue untouched.
+        t.edit_queued(1);
+        assert_eq!(t.input_modal.as_ref().unwrap().value, "second");
+        assert_eq!(t.pending_queue_edit, Some(b));
+        t.on_key(key(KeyCode::Esc, KeyModifiers::NONE));
+        assert!(t.input_modal.is_none());
+        assert!(t.pending_queue_edit.is_none());
+        assert_eq!(t.queued_len(), 2);
+        // Editing keeps ids and order; unknown ids are ignored.
+        assert!(t.update_queued(a, "first edited".into(), "first-edited".into()));
+        assert!(!t.update_queued(999, "x".into(), "x".into()));
+        t.remove_queued(1);
+        assert_eq!(t.queued_len(), 1);
+        let q = t.pop_queued().unwrap();
+        assert_eq!(q.id, a);
+        assert_eq!(q.visible, "first edited");
+        assert_eq!(q.payload, "first-edited");
+        assert!(t.pop_queued().is_none());
+        // Removing the item being edited closes the modal.
+        let c = t.enqueue_prompt("third".into(), "third".into());
+        t.edit_queued(0);
+        assert_eq!(t.pending_queue_edit, Some(c));
+        t.remove_queued(0);
+        assert!(t.input_modal.is_none());
+        assert!(t.pending_queue_edit.is_none());
+        // Clearing drops everything, including a pending edit.
+        t.enqueue_prompt("fourth".into(), "fourth".into());
+        t.edit_queued(0);
+        t.clear_queued();
+        assert!(!t.has_queued());
+        assert!(t.input_modal.is_none());
+        assert!(t.pending_queue_edit.is_none());
+        // Enter closes the modal but keeps the edit id for the repl to apply.
+        let fifth = t.enqueue_prompt("fifth".into(), "fifth".into());
+        t.edit_queued(0);
+        match t.on_key(key(KeyCode::Enter, KeyModifiers::NONE)) {
+            Action::InputSubmit(v) => assert_eq!(v, "fifth"),
+            other => panic!("expected InputSubmit, got {other:?}"),
+        }
+        assert!(t.input_modal.is_none());
+        assert_eq!(t.pending_queue_edit, Some(fifth));
+    }
+
+    #[test]
+    fn queue_rows_render_with_tappable_edit_and_remove() {
+        use ratatui::backend::TestBackend;
+        let mut t = Tui::new();
+        t.toggle_banner();
+        t.push(Entry::Info("hello".into()));
+        t.enqueue_prompt("first prompt".into(), "first prompt".into());
+        let second = t.enqueue_prompt("second prompt".into(), "second prompt".into());
+        let mut terminal = ratatui::Terminal::new(TestBackend::new(60, 18)).unwrap();
+        terminal.draw(|f| t.draw(f)).unwrap();
+        let buf = terminal.backend().buffer();
+        let screen: String = (0..buf.area.height)
+            .map(|y| {
+                (0..buf.area.width)
+                    .map(|x| buf.cell((x, y)).map(|c| c.symbol()).unwrap_or(" "))
+                    .collect::<String>()
+            })
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert!(screen.contains("first prompt"), "{screen}");
+        assert!(screen.contains("second prompt"), "{screen}");
+        assert!(screen.contains("edit") && screen.contains("remove"), "{screen}");
+        let remove = t
+            .tap_targets
+            .iter()
+            .find(|(_, tap)| matches!(tap, Tap::QueueRemove(1)))
+            .map(|(r, _)| *r)
+            .expect("remove control must be tappable");
+        t.on_mouse(mouse(
+            MouseEventKind::Up(MouseButton::Left),
+            remove.x + 1,
+            remove.y,
+        ));
+        assert_eq!(t.queued_len(), 1);
+        assert_ne!(t.queued[0].id, second);
+        terminal.draw(|f| t.draw(f)).unwrap();
+        let edit = t
+            .tap_targets
+            .iter()
+            .find(|(_, tap)| matches!(tap, Tap::QueueEdit(0)))
+            .map(|(r, _)| *r)
+            .expect("edit control must be tappable");
+        t.on_mouse(mouse(
+            MouseEventKind::Up(MouseButton::Left),
+            edit.x + 1,
+            edit.y,
+        ));
+        let modal = t.input_modal.as_ref().expect("tap opens edit modal");
+        assert_eq!(modal.value, "first prompt");
+        assert_eq!(t.pending_queue_edit, Some(t.queued[0].id));
+    }
+
+    #[test]
+    fn narrow_picker_shows_wrapped_detail_and_keeps_wire_value() {
+        use ratatui::backend::TestBackend;
+        let mut t = Tui::new();
+        let detail = "alpha beta gamma delta epsilon zeta eta theta";
+        let label = "openrouter-provider-very-long";
+        t.open_picker_rows(
+            "provider_use",
+            vec![
+                PickerRow::new(label, detail)
+                    .badge("active")
+                    .wire("openrouter\tcustom-wire"),
+                PickerRow::new("groq", "llama"),
+            ],
+        );
+        let mut terminal = ratatui::Terminal::new(TestBackend::new(40, 20)).unwrap();
+        terminal.draw(|f| t.draw(f)).unwrap();
+        let p = t.picker.as_ref().unwrap();
+        assert!(p.detail_h > 0, "truncated row must open the detail pane");
+        let rect = t.last_picker.unwrap();
+        assert!(rect.height <= 20);
+        let buf = terminal.backend().buffer();
+        let screen: String = (0..buf.area.height)
+            .map(|y| {
+                (0..buf.area.width)
+                    .map(|x| buf.cell((x, y)).map(|c| c.symbol()).unwrap_or(" "))
+                    .collect::<String>()
+            })
+            .collect::<Vec<_>>()
+            .join("\n");
+        for word in ["alpha", "theta", "active", "provider"] {
+            assert!(screen.contains(word), "detail pane missing {word:?}:\n{screen}");
+        }
+        // Toggle hides the pane; Enter still yields the hidden wire value.
+        t.on_key(key(KeyCode::Tab, KeyModifiers::NONE));
+        terminal.draw(|f| t.draw(f)).unwrap();
+        assert_eq!(t.picker.as_ref().unwrap().detail_h, 0);
+        let sel = match t.on_key(key(KeyCode::Enter, KeyModifiers::NONE)) {
+            Action::OpenSlash(s) => s,
+            other => panic!("expected picker choice, got {other:?}"),
+        };
+        assert_eq!(sel, "provider_use:openrouter\tcustom-wire");
+
+        // Tapping the footer toggle hides and re-opens the pane; tapping an
+        // item row still picks the right item with the pane's rows accounted for.
+        t.open_picker_rows(
+            "provider_use",
+            vec![
+                PickerRow::new(label, detail)
+                    .badge("active")
+                    .wire("openrouter\tcustom-wire"),
+                PickerRow::new("groq", "llama"),
+            ],
+        );
+        terminal.draw(|f| t.draw(f)).unwrap();
+        assert!(t.picker.as_ref().unwrap().detail_h > 0);
+        let footer_toggle = t
+            .tap_targets
+            .iter()
+            .find(|(r, tap)| matches!(tap, Tap::PickerDetailToggle) && r.height == 1)
+            .map(|(r, _)| *r)
+            .expect("footer detail toggle must be tappable");
+        t.on_mouse(mouse(
+            MouseEventKind::Up(MouseButton::Left),
+            footer_toggle.x + 1,
+            footer_toggle.y,
+        ));
+        terminal.draw(|f| t.draw(f)).unwrap();
+        assert_eq!(t.picker.as_ref().unwrap().detail_h, 0);
+        let footer_toggle = t
+            .tap_targets
+            .iter()
+            .find(|(r, tap)| matches!(tap, Tap::PickerDetailToggle) && r.height == 1)
+            .map(|(r, _)| *r)
+            .expect("footer detail toggle must stay tappable");
+        t.on_mouse(mouse(
+            MouseEventKind::Up(MouseButton::Left),
+            footer_toggle.x + 1,
+            footer_toggle.y,
+        ));
+        terminal.draw(|f| t.draw(f)).unwrap();
+        assert!(t.picker.as_ref().unwrap().detail_h > 0);
+        let rect = t.last_picker.unwrap();
+        let tap_row = |t: &mut Tui, row: u16| {
+            t.on_mouse(mouse(
+                MouseEventKind::Up(MouseButton::Left),
+                rect.x + 3,
+                rect.y + 2 + row,
+            ))
+        };
+        // Tap the second visible item ("groq").
+        let action = tap_row(&mut t, 1);
+        assert!(
+            matches!(action, Some(Action::OpenSlash(ref s)) if s == "provider_use:groq · llama"),
+            "got {action:?}"
+        );
+    }
+
+    #[test]
+    fn picker_detail_pane_taps_toggle_it() {
+        use ratatui::backend::TestBackend;
+        let mut t = Tui::new();
+        t.open_picker_rows(
+            "provider_use",
+            vec![PickerRow::new(
+                "openrouter-provider-very-long",
+                "alpha beta gamma delta epsilon zeta eta theta",
+            )],
+        );
+        let mut terminal = ratatui::Terminal::new(TestBackend::new(40, 20)).unwrap();
+        terminal.draw(|f| t.draw(f)).unwrap();
+        let pane = t
+            .tap_targets
+            .iter()
+            .find(|(r, tap)| matches!(tap, Tap::PickerDetailToggle) && r.height > 1)
+            .map(|(r, _)| *r)
+            .expect("detail pane must be tappable");
+        t.on_mouse(mouse(
+            MouseEventKind::Up(MouseButton::Left),
+            pane.x + 1,
+            pane.y,
+        ));
+        terminal.draw(|f| t.draw(f)).unwrap();
+        assert_eq!(t.picker.as_ref().unwrap().detail_h, 0);
     }
 }

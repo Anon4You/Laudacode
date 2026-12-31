@@ -5,6 +5,7 @@
 | Command | Description |
 |---|---|
 | `/help` | Command overview |
+| `/find [query]` | Search the transcript; `Enter`/`↓` next, `Shift+Enter`/`↑` previous, `Esc` closes |
 | `/models` | Pick a model from any configured provider; recent and free choices first |
 | `/model` | Alias of `/models` |
 | `/approvals` | Switch approval mode |
@@ -66,6 +67,14 @@ Termux:API; desktop clipboard tools are used as a fallback.
 - `Ctrl+O` expands full tool output and thinking in place; press again to
   collapse. Thought blocks stream live while the model thinks and then collapse
   to `+ Thought · 1.1s`; tap (or click) the block to toggle its body.
+- `Ctrl+F` (or `/find [query]`) searches the transcript case-insensitively.
+  Type in the search bar that replaces the hint strip; matches highlight in
+  place and jump into view. `Enter`/`↓` next, `Shift+Enter`/`↑` previous,
+  `Esc` closes; the prev/next/close controls are tappable.
+- Prompts submitted while the agent is busy wait above the composer instead of
+  being sent immediately. Tap a queued row (or `✎ edit`) to edit it and `×
+  remove` to drop it; remaining prompts dispatch in order when the turn
+  finishes. `/clear` discards queued prompts too.
 - Shell commands appear as live cells with streamed output while they run; tap
   a finished command or tool result to expand its full output in place.
 - Edits render colored diffs in the transcript. `/diff` opens a scrollable
@@ -91,9 +100,10 @@ Termux:API; desktop clipboard tools are used as a fallback.
   back to history. The caret stays visible when the draft is taller than the
   box.
 - Pickers and approval prompts open as bottom sheets sized to their content;
-  tap picker rows or approval options directly. Tap the mode pill in the
-  composer border to cycle modes, and tap inside the composer to place the
-  caret.
+  tap picker rows or approval options directly. When the selected picker row is
+  truncated (or when toggled with `Tab` or a tap), a detail pane wraps its full
+  label, detail, and badge below the list. Tap the mode pill in the composer
+  border to cycle modes, and tap inside the composer to place the caret.
 
 ## Sessions and checkpoints
 

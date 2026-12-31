@@ -2673,6 +2673,9 @@ impl App {
             while let Ok(ev) = events.lock().unwrap().try_recv() {
                 apply_worker_event(tui, ev);
             }
+            // A turn just finished (or the worker is idle) — send the next
+            // queued prompt unless a dialog is covering the UI.
+            dispatch_queued(tui, &ui_cmd);
 
             match action {
                 KeyAction::Quit => {
@@ -3013,23 +3016,14 @@ impl App {
                             "no provider configured — run /provider and choose add\n(pick tokenrouter/openai/openrouter/… → API key → model)".into(),
                         ));
                     } else if tui.is_busy() && !text.starts_with('#') && !text.starts_with('!') {
-                        // Queue the next prompt while the agent works — it runs
-                        // automatically when the current turn finishes.
-                        tui.push(Entry::User(format!("⏳ {text}")));
-                        tui.dash.messages += 1;
-                        tui.set_status("queued");
-                        // A queued custom command must be rendered too; sending
-                        // the raw `/name` would hit "unknown command" later.
-                        let prompt = expand_custom_command(tui, &text, &project_cwd).unwrap_or_else(
-                            || {
-                                if text.starts_with('/') {
-                                    text
-                                } else {
-                                    expand_at_files(&text, &project_cwd)
-                                }
-                            },
-                        );
-                        let _ = ui_cmd.send(WorkerCmd::Submit(prompt));
+                        // Keep the prompt local until the current turn ends so
+                        // it can still be edited or removed above the composer.
+                        let payload = expand_at_files(&text, &project_cwd);
+                        tui.enqueue_prompt(text, payload);
+                        tui.set_status(format!(
+                            "queued ({}) — tap ✎ edit or × remove",
+                            tui.queued_len()
+                        ));
                     } else {
                         let prompt = text.clone();
                         // Custom commands take priority over built-ins.
@@ -3061,7 +3055,9 @@ impl App {
                 }
                 KeyAction::InputSubmit(value) => {
                     // Answer from the centered input dialog (API key / model / session).
-                    if let Some(action) = tui.pending_session.take() {
+                    if let Some(id) = tui.pending_queue_edit.take() {
+                        apply_queued_edit(tui, id, &value, &project_cwd);
+                    } else if let Some(action) = tui.pending_session.take() {
                         match action {
                             tuiapp::SessionAction::Rename => {
                                 let _ = ui_cmd.send(WorkerCmd::RenameSession(value));
@@ -3549,6 +3545,7 @@ fn apply_worker_event(tui: &mut Tui, ev: WorkerEvent) {
         } => {
             let count = entries.len();
             tui.close_diff();
+            tui.clear_queued();
             tui.entries.clear();
             for e in entries {
                 tui.push(e);
@@ -3674,6 +3671,46 @@ fn home_shortened(p: &std::path::Path) -> String {
             .map(|rel| format!("~/{}", rel.display()))
             .unwrap_or_else(|_| p.display().to_string()),
         None => p.display().to_string(),
+    }
+}
+
+/// Save an edit from the queued-prompt modal, re-expanding commands and
+/// `@file` references so the eventual worker payload matches the new text.
+fn apply_queued_edit(tui: &mut Tui, id: u64, value: &str, cwd: &std::path::Path) {
+    let value = value.trim();
+    if value.is_empty() {
+        tui.set_status("empty prompt — queue unchanged");
+        return;
+    }
+    let payload = if let Some(rendered) = expand_custom_command(tui, value, cwd) {
+        rendered
+    } else if value.starts_with('/') || value.starts_with('#') || value.starts_with('!') {
+        value.to_string()
+    } else {
+        expand_at_files(value, cwd)
+    };
+    if tui.update_queued(id, value.to_string(), payload) {
+        tui.set_status("queued prompt updated");
+    } else {
+        tui.set_status("queued prompt already removed");
+    }
+}
+
+/// Send the oldest locally queued prompt once the worker is idle and no
+/// dialog is covering the UI (so an open edit modal is never bypassed).
+fn dispatch_queued(tui: &mut Tui, cmd: &Sender<WorkerCmd>) {
+    if tui.is_busy() || !tui.has_queued() || !tui.queue_dispatch_allowed() {
+        return;
+    }
+    if let Some(q) = tui.pop_queued() {
+        tui.push(Entry::User(q.visible));
+        tui.dash.messages += 1;
+        // Memory notes and shell passthrough do not emit Busy(false).
+        if !q.payload.starts_with('#') && !q.payload.starts_with('!') {
+            tui.set_busy(true, "working");
+        }
+        tui.set_status("thinking");
+        let _ = cmd.send(WorkerCmd::Submit(q.payload));
     }
 }
 
@@ -3935,9 +3972,15 @@ fn handle_slash(tui: &mut Tui, cmd: &Sender<WorkerCmd>, line: &str) -> bool {
             let _ = cmd.send(WorkerCmd::Compact);
         }
         "clear" | "new" => {
+            tui.clear_queued();
             let _ = cmd.send(WorkerCmd::Clear);
             tui.entries.clear();
             tui.push(Entry::Info("conversation cleared".into()));
+        }
+        "find" => {
+            let query = arg.join(" ");
+            tui.open_search(query);
+            tui.set_status("search transcript — ↑↓/enter navigate · esc close");
         }
         "quit" | "exit" => {
             tui.push(Entry::Info("goodbye".into()));
@@ -5388,6 +5431,7 @@ mod tests {
             "skills",
             "compact",
             "clear",
+            "find",
             "quit",
             "provider",
             "model",
@@ -6303,6 +6347,107 @@ mod tests {
         ];
         let replay = transcript_entries(&with_markers);
         assert_eq!(replay.len(), 1);
+    }
+
+    #[test]
+    fn find_slash_opens_search_bar_and_clear_drops_queue() {
+        let (tx, rx) = std::sync::mpsc::channel();
+        let mut t = Tui::new();
+        assert!(handle_slash(&mut t, &tx, "/find needle"));
+        assert_eq!(t.active_search_query(), Some("needle"));
+        assert!(rx.try_recv().is_err(), "/find must stay UI-side");
+        t.on_key(crossterm::event::KeyEvent::new(
+            crossterm::event::KeyCode::Esc,
+            crossterm::event::KeyModifiers::NONE,
+        ));
+        assert_eq!(t.active_search_query(), None);
+        assert!(handle_slash(&mut t, &tx, "/find"));
+        assert_eq!(t.active_search_query(), Some(""));
+
+        t.close_search();
+        t.enqueue_prompt("queued".into(), "queued payload".into());
+        assert!(handle_slash(&mut t, &tx, "/clear"));
+        assert!(!t.has_queued());
+        assert!(matches!(rx.try_recv(), Ok(WorkerCmd::Clear)));
+    }
+
+    #[test]
+    fn dispatch_queued_only_when_idle_and_unblocked() {
+        let (tx, rx) = std::sync::mpsc::channel();
+        let mut t = Tui::new();
+        t.set_busy(true, "working");
+        t.enqueue_prompt("first".into(), "first expanded".into());
+        t.enqueue_prompt("second".into(), "second expanded".into());
+        t.enqueue_prompt("third".into(), "third expanded".into());
+        dispatch_queued(&mut t, &tx);
+        assert!(rx.try_recv().is_err(), "busy worker must not get prompts");
+        t.remove_queued(1); // drop "second"
+        t.set_busy(false, "working");
+        t.open_input_modal(tuiapp::InputModal::new("Edit queued prompt", "", false));
+        dispatch_queued(&mut t, &tx);
+        assert!(rx.try_recv().is_err(), "open modal blocks dispatch");
+        t.input_modal = None;
+        // Enter closes the modal before the edited value is applied; keep
+        // dispatch blocked while that pending edit is still unconsumed.
+        t.pending_queue_edit = Some(t.queued_items()[0].id);
+        dispatch_queued(&mut t, &tx);
+        assert!(
+            rx.try_recv().is_err(),
+            "pending edit must apply before dispatch"
+        );
+        t.pending_queue_edit = None;
+        dispatch_queued(&mut t, &tx);
+        assert!(matches!(
+            rx.try_recv(),
+            Ok(WorkerCmd::Submit(p)) if p == "first expanded"
+        ));
+        assert!(t.is_busy());
+        assert_eq!(t.queued_len(), 1);
+        assert!(matches!(
+            t.entries.last(),
+            Some(Entry::User(u)) if u == "first"
+        ));
+        dispatch_queued(&mut t, &tx);
+        assert!(rx.try_recv().is_err(), "next item waits for idle again");
+        t.set_busy(false, "working");
+        dispatch_queued(&mut t, &tx);
+        assert!(matches!(
+            rx.try_recv(),
+            Ok(WorkerCmd::Submit(p)) if p == "third expanded"
+        ));
+        assert!(!t.has_queued());
+        assert_eq!(t.dash.messages, 2);
+    }
+
+    #[test]
+    fn queued_prompt_edit_reexpands_and_keeps_order() {
+        let dir = std::env::temp_dir().join(format!("lc-qedit-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("notes.txt"), "SECRET NOTE").unwrap();
+        let mut t = Tui::new();
+        let id = t.enqueue_prompt("old".into(), "old payload".into());
+        let other = t.enqueue_prompt("second".into(), "second payload".into());
+        apply_queued_edit(&mut t, id, "read @notes.txt please", &dir);
+        assert_eq!(t.queued_items()[0].visible, "read @notes.txt please");
+        assert!(
+            t.queued_items()[0].payload.contains("SECRET NOTE"),
+            "{:?}",
+            t.queued_items()[0]
+        );
+        assert_eq!(t.queued_items()[1].id, other);
+        // Custom commands expand again when edited.
+        t.set_custom_cmds(vec![("greet".into(), "say hi".into())]);
+        t.custom_templates
+            .insert("greet".into(), "Hello $ARGUMENTS".into());
+        apply_queued_edit(&mut t, id, "/greet world", &dir);
+        assert_eq!(t.queued_items()[0].payload, "Hello world");
+        // Empty edits leave the item unchanged.
+        let before = t.queued_items()[0].clone();
+        apply_queued_edit(&mut t, id, "   ", &dir);
+        assert_eq!(t.queued_items()[0].visible, before.visible);
+        assert_eq!(t.queued_items()[0].payload, before.payload);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
 }

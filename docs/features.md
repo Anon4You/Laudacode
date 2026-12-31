@@ -53,12 +53,12 @@
 
 | Feature | Description |
 |---|---|
-| Streaming UI | Token streaming, wrapped prompt blocks, GFM tables and task-list checkboxes, live tappable thought blocks with duration, streamed command output, live plan checklist, tappable tool output plus `Ctrl+O` full view, and elapsed time. |
+| Streaming UI | Token streaming, wrapped prompt blocks, GFM tables and task-list checkboxes, live tappable thought blocks with duration, streamed command output, tappable tool output plus `Ctrl+O` full view, `Ctrl+F` transcript search, editable/removable queued prompts, and elapsed time. |
 | Syntax highlighting | Code blocks and diffs for Rust, Python, JavaScript/TypeScript, Go, C/C++, Java, shell, TOML, YAML, and JSON. |
 | Themes | 17 built-in color themes, applied consistently across the UI. |
 | Adaptive layout | Banner art collapses to a one-line header on small screens. |
 | Sidebar control | `/sidebar show`, `hide`, or `auto`; `show` forces the dashboard even on narrow terminals. |
-| Mouse and touch | Two-finger/wheel scroll, `PgUp`/`PgDn`/`Home`/`End`; stray touch events are ignored and a scrolled-back view stays put while output arrives. Drag selects text (`Ctrl+C` copies). Tap picker rows, the mode pill, or the composer caret; `?` opens the shortcuts dialog. |
+| Mouse and touch | Two-finger/wheel scroll, `PgUp`/`PgDn`/`Home`/`End`; stray touch events are ignored and a scrolled-back view stays put while output arrives. Drag selects text (`Ctrl+C` copies). Tap picker rows, the picker detail toggle, queued-prompt edit/remove controls, the mode pill, or the composer caret; `?` opens the shortcuts dialog. |
 | Prompt history | Persistent `↑`/`↓` recall with draft restoration. |
 | Ambient effects | Optional banner-only effects, automatically paused while streaming. |
 
