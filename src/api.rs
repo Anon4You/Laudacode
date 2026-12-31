@@ -366,6 +366,12 @@ pub struct ChatClient {
     /// `--enable-auto-tool-choice`). Later turns skip `tools` so chat keeps
     /// working; switching provider rebuilds the client and clears it.
     tools_unsupported: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    /// Set when the server rejects `stream_options`. Later turns omit it and
+    /// the context meter falls back to an estimate.
+    stream_options_unsupported: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    /// Models the server told us to call through `/responses` instead of
+    /// `/chat/completions`. Later turns go there directly.
+    responses_models: std::sync::Arc<std::sync::Mutex<std::collections::HashSet<String>>>,
 }
 
 #[derive(Default, serde::Deserialize)]
@@ -765,6 +771,10 @@ impl ChatClient {
             max_retries: DEFAULT_MAX_RETRIES,
             kind: kind.to_string(),
             tools_unsupported: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            stream_options_unsupported: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(
+                false,
+            )),
+            responses_models: Default::default(),
         })
     }
 
@@ -877,15 +887,32 @@ impl ChatClient {
         if is_cancelled(cancel) {
             bail!("cancelled");
         }
+        let use_responses = self
+            .responses_models
+            .lock()
+            .is_ok_and(|models| models.contains(model));
+        if use_responses {
+            return self
+                .stream_responses(model, messages, tools, on_event, cancel)
+                .await;
+        }
         let tools_enabled = !tools.is_empty()
             && !self
                 .tools_unsupported
                 .load(std::sync::atomic::Ordering::Relaxed);
         let mut body = serde_json::json!({
             "model": model,
-            "messages": messages,
+            "messages": chat_messages(messages)?,
             "stream": true,
         });
+        // Many OpenAI-compatible servers only report streaming token usage
+        // when asked for it.
+        if !self
+            .stream_options_unsupported
+            .load(std::sync::atomic::Ordering::Relaxed)
+        {
+            body["stream_options"] = serde_json::json!({ "include_usage": true });
+        }
         if tools_enabled {
             body["tools"] = serde_json::to_value(tools)?;
         }
@@ -920,7 +947,9 @@ impl ChatClient {
             bail!("cancelled");
         }
 
-        if !resp.status().is_success() {
+        // Each pass drops one rejected optional field, so this ends after at
+        // most two fallbacks (stream_options and tools, in either order).
+        while !resp.status().is_success() {
             let status = resp.status();
             // Capture Retry-After before the body is consumed.
             let resp_retry_after: Option<String> = resp
@@ -930,7 +959,18 @@ impl ChatClient {
                 .map(str::to_string);
             let text = resp.text().await.unwrap_or_default();
             let msg = api_error_message(&text, status);
-            if tools_enabled && is_tool_choice_rejection(status, &msg) {
+            if wants_responses_api(status, &msg) {
+                return self
+                    .stream_responses(model, messages, tools, on_event, cancel)
+                    .await;
+            }
+            if body.get("stream_options").is_some() && is_stream_options_rejection(status, &text) {
+                self.stream_options_unsupported
+                    .store(true, std::sync::atomic::Ordering::Relaxed);
+                if let Some(obj) = body.as_object_mut() {
+                    obj.remove("stream_options");
+                }
+            } else if body.get("tools").is_some() && is_tool_choice_rejection(status, &msg) {
                 self.tools_unsupported
                     .store(true, std::sync::atomic::Ordering::Relaxed);
                 on_event(StreamEvent::Notice(
@@ -941,32 +981,6 @@ impl ChatClient {
                 if let Some(obj) = body.as_object_mut() {
                     obj.remove("tools");
                 }
-                let mut notice = |msg: String| on_event(StreamEvent::Notice(msg));
-                resp = self
-                    .send_with_retry(
-                        || Ok(self.http.post(&url).headers(self.headers()?).json(&body)),
-                        Some(&mut notice),
-                        cancel,
-                    )
-                    .await?;
-                if is_cancelled(cancel) {
-                    bail!("cancelled");
-                }
-                if !resp.status().is_success() {
-                    let status = resp.status();
-                    let retry_after: Option<String> = resp
-                        .headers()
-                        .get(reqwest::header::RETRY_AFTER)
-                        .and_then(|v| v.to_str().ok())
-                        .map(str::to_string);
-                    let text = resp.text().await.unwrap_or_default();
-                    return Err(api_error(
-                        status,
-                        api_error_message(&text, status),
-                        retry_after.as_deref(),
-                        self.max_retries,
-                    ));
-                }
             } else {
                 return Err(api_error(
                     status,
@@ -974,6 +988,17 @@ impl ChatClient {
                     resp_retry_after.as_deref(),
                     self.max_retries,
                 ));
+            }
+            let mut notice = |msg: String| on_event(StreamEvent::Notice(msg));
+            resp = self
+                .send_with_retry(
+                    || Ok(self.http.post(&url).headers(self.headers()?).json(&body)),
+                    Some(&mut notice),
+                    cancel,
+                )
+                .await?;
+            if is_cancelled(cancel) {
+                bail!("cancelled");
             }
         }
 
@@ -1103,6 +1128,132 @@ impl ChatClient {
         turn.tool_calls = acc.into_iter().map(ToolCallAcc::finish).collect();
 
         Ok(turn)
+    }
+
+    /// OpenAI Responses API transport, for models that refuse function tools
+    /// on `/chat/completions`. Stateless (`store: false`): the whole history is
+    /// sent each turn, with encrypted reasoning items replayed so the model
+    /// keeps its train of thought between tool calls.
+    async fn stream_responses<F>(
+        &self,
+        model: &str,
+        messages: &[Message],
+        tools: &[ToolDef],
+        mut on_event: F,
+        cancel: Option<&std::sync::atomic::AtomicBool>,
+    ) -> Result<Turn>
+    where
+        F: FnMut(StreamEvent),
+    {
+        let mut body = serde_json::json!({
+            "model": model,
+            "input": responses_input(messages, Some(model)),
+            "stream": true,
+            "store": false,
+            "include": ["reasoning.encrypted_content"],
+        });
+        if !tools.is_empty() {
+            body["tools"] = tools
+                .iter()
+                .map(|t| {
+                    serde_json::json!({
+                        "type": "function",
+                        "name": t.function.name,
+                        "description": t.function.description,
+                        "parameters": t.function.parameters,
+                        // Unlike chat completions, this API defaults to strict
+                        // schemas, which our optional parameters do not meet.
+                        "strict": false,
+                    })
+                })
+                .collect();
+        }
+        if let Some(effort) = &self.reasoning_effort {
+            body["reasoning"] = serde_json::json!({ "effort": effort });
+        }
+
+        let url = self.endpoint("/responses");
+        let resp = loop {
+            let resp = {
+                let mut notice = |msg: String| on_event(StreamEvent::Notice(msg));
+                self.send_with_retry(
+                    || Ok(self.http.post(&url).headers(self.headers()?).json(&body)),
+                    Some(&mut notice),
+                    cancel,
+                )
+                .await?
+            };
+            if is_cancelled(cancel) {
+                bail!("cancelled");
+            }
+            let status = resp.status();
+            if status.is_success() {
+                break resp;
+            }
+            let retry_after: Option<String> = resp
+                .headers()
+                .get(reqwest::header::RETRY_AFTER)
+                .and_then(|v| v.to_str().ok())
+                .map(str::to_string);
+            let text = resp.text().await.unwrap_or_default();
+            // Model without encrypted reasoning, or saved items this key can't
+            // decrypt: carry on without them. Happens at most once.
+            if status == reqwest::StatusCode::BAD_REQUEST
+                && text.contains("encrypted")
+                && body.get("include").is_some()
+            {
+                if let Some(obj) = body.as_object_mut() {
+                    obj.remove("include");
+                }
+                body["input"] = responses_input(messages, None);
+                continue;
+            }
+            return Err(api_error(
+                status,
+                api_error_message(&text, status),
+                retry_after.as_deref(),
+                self.max_retries,
+            ));
+        };
+        if let Ok(mut models) = self.responses_models.lock() {
+            models.insert(model.to_string());
+        }
+
+        let mut stream = resp.bytes_stream();
+        let mut buf: Vec<u8> = Vec::with_capacity(8 * 1024);
+        let mut acc = ResponsesAcc::default();
+        while !acc.done {
+            let item = match tokio::time::timeout(RESPONSES_IDLE, stream.next()).await {
+                Err(_) => bail!(
+                    "stream stalled — no data for {}s (server hung up?)",
+                    RESPONSES_IDLE.as_secs()
+                ),
+                Ok(None) => break,
+                Ok(Some(item)) => item,
+            };
+            if is_cancelled(cancel) {
+                bail!("cancelled");
+            }
+            buf.extend_from_slice(&item.context("connection lost while streaming")?);
+            while let Some((_sep, consume)) = find_frame_end(&buf) {
+                let frame: Vec<u8> = buf.drain(..consume).collect();
+                acc.absorb_frame(&frame, &mut on_event)?;
+            }
+            if buf.len() > MAX_SSE_FRAME {
+                bail!(
+                    "SSE frame exceeded {} bytes — server is not speaking the protocol",
+                    MAX_SSE_FRAME
+                );
+            }
+        }
+        // The final frame may arrive without its trailing blank line.
+        if !acc.done && !buf.is_empty() {
+            acc.absorb_frame(&buf, &mut on_event)?;
+        }
+        if !acc.done {
+            bail!("stream ended before response.completed (truncated response)");
+        }
+        Ok(acc.finish(model))
     }
 
     /// Aitopia (extensions.aitopia.ai) adapter — free, no API key.
@@ -1461,7 +1612,7 @@ impl ChatClient {
             }
             return Ok(());
         }
-        let body = serde_json::json!({
+        let mut body = serde_json::json!({
             "model": model,
             "messages": [{"role": "user", "content": "ping"}],
             "max_tokens": 1,
@@ -1470,20 +1621,42 @@ impl ChatClient {
         let url = self.endpoint("/chat/completions");
         // Same retry budget as a real turn: a probe that trips over a blip
         // would otherwise reject a perfectly good key.
-        let resp = self
-            .send_with_retry(
-                || Ok(self.http.post(&url).headers(self.headers()?).json(&body)),
-                None,
-                None,
-            )
-            .await
-            .context("probe request failed")?;
-        if !resp.status().is_success() {
+        loop {
+            let resp = self
+                .send_with_retry(
+                    || Ok(self.http.post(&url).headers(self.headers()?).json(&body)),
+                    None,
+                    None,
+                )
+                .await
+                .context("probe request failed")?;
+            if resp.status().is_success() {
+                return Ok(());
+            }
             let status = resp.status();
             let msg = Self::parse_error_body(resp).await;
+            // Newer OpenAI models only accept `max_completion_tokens`; most
+            // compatible servers only know `max_tokens`, so try that first.
+            if body.get("max_tokens").is_some() && wants_max_completion_tokens(status, &msg) {
+                if let Some(obj) = body.as_object_mut() {
+                    obj.remove("max_tokens");
+                    obj.insert("max_completion_tokens".into(), serde_json::json!(16));
+                }
+                continue;
+            }
+            if wants_responses_api(status, &msg) {
+                self.stream_chat(model, &[Message::user("ping")], &[], |_| {}, None)
+                    .await
+                    .context("key/model check failed")?;
+                return Ok(());
+            }
+            // The model ran and used up the tiny budget (reasoning models do
+            // this), which proves that both key and model work.
+            if is_output_limit_reached(status, &msg) {
+                return Ok(());
+            }
             bail!("key/model check failed ({status}): {msg}");
         }
-        Ok(())
     }
 
     /// Generate embeddings through the OpenAI-compatible `/embeddings`
@@ -1698,6 +1871,221 @@ fn is_tool_choice_rejection(status: reqwest::StatusCode, msg: &str) -> bool {
         || msg.contains("tool_choice")
         || msg.contains("tool-call-parser")
         || msg.contains("tool calling")
+}
+
+/// Reasoning models can think silently for minutes on the Responses API, so
+/// its idle limit is longer than [`STREAM_IDLE`].
+const RESPONSES_IDLE: Duration = Duration::from_secs(300);
+
+/// Key inside `ToolCall::extra_content` holding Responses reasoning items.
+const RESPONSES_KEY: &str = "openai_responses";
+
+/// OpenAI names `/v1/responses` when a model can't serve the request through
+/// `/chat/completions` (e.g. function tools on newer reasoning models).
+fn wants_responses_api(status: reqwest::StatusCode, msg: &str) -> bool {
+    matches!(status.as_u16(), 400 | 404) && msg.contains("v1/responses")
+}
+
+/// History for `/chat/completions`, minus saved Responses reasoning items:
+/// other providers would reject or be billed for the opaque blobs.
+fn chat_messages(messages: &[Message]) -> Result<serde_json::Value> {
+    let mut messages = messages.to_vec();
+    for tc in messages.iter_mut().flat_map(|m| m.tool_calls.iter_mut()) {
+        if tc
+            .extra_content
+            .as_ref()
+            .is_some_and(|x| x.get(RESPONSES_KEY).is_some())
+        {
+            tc.extra_content = None;
+        }
+    }
+    Ok(serde_json::to_value(messages)?)
+}
+
+/// Convert chat history to Responses `input` items. Saved reasoning items are
+/// replayed only when they came from `reasoning_model`.
+fn responses_input(messages: &[Message], reasoning_model: Option<&str>) -> serde_json::Value {
+    use serde_json::json;
+    let mut items = Vec::new();
+    for m in messages {
+        let text = m.content.as_deref().unwrap_or_default();
+        if let Some(id) = &m.tool_call_id {
+            items.push(json!({
+                "type": "function_call_output",
+                "call_id": id,
+                "output": text,
+            }));
+            continue;
+        }
+        for tc in &m.tool_calls {
+            let Some(saved) = tc.extra_content.as_ref().and_then(|x| x.get(RESPONSES_KEY)) else {
+                continue;
+            };
+            if reasoning_model.is_some() && saved["model"].as_str() == reasoning_model {
+                items.extend(saved["items"].as_array().into_iter().flatten().cloned());
+            }
+        }
+        if !m.images.is_empty() {
+            let mut parts = Vec::new();
+            if !text.is_empty() {
+                parts.push(json!({ "type": "input_text", "text": text }));
+            }
+            for uri in &m.images {
+                parts.push(json!({ "type": "input_image", "image_url": uri }));
+            }
+            items.push(json!({ "role": m.role, "content": parts }));
+        } else if !text.is_empty() {
+            items.push(json!({ "role": m.role, "content": text }));
+        }
+        for tc in &m.tool_calls {
+            items.push(json!({
+                "type": "function_call",
+                "call_id": tc.id,
+                "name": tc.tool_name(),
+                "arguments": tc.function.arguments,
+            }));
+        }
+    }
+    serde_json::Value::Array(items)
+}
+
+/// Assembles a [`Turn`] from Responses API stream events.
+#[derive(Default)]
+struct ResponsesAcc {
+    turn: Turn,
+    reasoning_items: Vec<serde_json::Value>,
+    done: bool,
+}
+
+impl ResponsesAcc {
+    fn absorb_frame<F: FnMut(StreamEvent)>(
+        &mut self,
+        frame: &[u8],
+        on_event: &mut F,
+    ) -> Result<()> {
+        let text = String::from_utf8_lossy(frame);
+        for line in text.lines() {
+            let Some(data) = line.trim().strip_prefix("data:") else {
+                continue;
+            };
+            if let Ok(ev) = serde_json::from_str::<serde_json::Value>(data.trim()) {
+                self.absorb(&ev, on_event)?;
+            }
+        }
+        Ok(())
+    }
+
+    fn absorb<F: FnMut(StreamEvent)>(
+        &mut self,
+        ev: &serde_json::Value,
+        on_event: &mut F,
+    ) -> Result<()> {
+        let delta = ev["delta"].as_str().unwrap_or_default();
+        match ev["type"].as_str().unwrap_or_default() {
+            "response.output_text.delta" | "response.refusal.delta" if !delta.is_empty() => {
+                self.turn.content.push_str(delta);
+                on_event(StreamEvent::Content(delta.to_string()));
+            }
+            "response.reasoning_summary_text.delta" | "response.reasoning_text.delta"
+                if !delta.is_empty() =>
+            {
+                self.turn.reasoning.push_str(delta);
+                on_event(StreamEvent::Reasoning(delta.to_string()));
+            }
+            // Carries the complete item, so argument deltas can be ignored.
+            "response.output_item.done" => {
+                let item = &ev["item"];
+                let field = |k: &str| item[k].as_str().unwrap_or_default().to_string();
+                match item["type"].as_str() {
+                    // A call cut off by the token limit has broken arguments.
+                    Some("function_call") if item["status"].as_str() != Some("incomplete") => {
+                        self.turn.tool_calls.push(ToolCall {
+                            id: field("call_id"),
+                            kind: "function".into(),
+                            function: FunctionCall {
+                                name: field("name"),
+                                arguments: field("arguments"),
+                            },
+                            extra_content: None,
+                        });
+                    }
+                    Some("reasoning") if item["encrypted_content"].is_string() => {
+                        self.reasoning_items.push(item.clone());
+                    }
+                    _ => {}
+                }
+            }
+            kind @ ("response.completed" | "response.incomplete") => {
+                let u = &ev["response"]["usage"];
+                if u.is_object() {
+                    let n = |v: &serde_json::Value| v.as_u64().unwrap_or(0);
+                    // `input_tokens` already includes cached tokens, so the
+                    // cache fields stay empty (see `Usage::billable_prompt`).
+                    let usage = Usage {
+                        prompt_tokens: n(&u["input_tokens"]),
+                        completion_tokens: n(&u["output_tokens"]),
+                        total_tokens: n(&u["total_tokens"]),
+                        reasoning_tokens: u["output_tokens_details"]["reasoning_tokens"].as_u64(),
+                        ..Default::default()
+                    };
+                    self.turn.usage = Some(usage);
+                    on_event(StreamEvent::Usage(usage));
+                }
+                let reason = if kind == "response.incomplete" {
+                    "length"
+                } else if self.turn.tool_calls.is_empty() {
+                    "stop"
+                } else {
+                    "tool_calls"
+                };
+                self.turn.finish_reason = Some(reason.into());
+                self.done = true;
+            }
+            "response.failed" | "error" => {
+                let msg = [
+                    &ev["response"]["error"]["message"],
+                    &ev["error"]["message"],
+                    &ev["message"],
+                ]
+                .into_iter()
+                .find_map(|m| m.as_str())
+                .unwrap_or("no details");
+                bail!("API error while streaming: {msg}");
+            }
+            _ => {}
+        }
+        Ok(())
+    }
+
+    /// Reasoning items ride on the first tool call: that is the only place
+    /// the API needs them back, and it survives session save/restore.
+    fn finish(mut self, model: &str) -> Turn {
+        if !self.reasoning_items.is_empty() {
+            if let Some(tc) = self.turn.tool_calls.first_mut() {
+                tc.extra_content = Some(serde_json::json!({
+                    RESPONSES_KEY: { "model": model, "items": self.reasoning_items }
+                }));
+            }
+        }
+        self.turn
+    }
+}
+
+/// The server refuses the optional `stream_options` field. Checks the raw
+/// body: validation errors often name the field outside the message.
+fn is_stream_options_rejection(status: reqwest::StatusCode, body: &str) -> bool {
+    matches!(status.as_u16(), 400 | 422)
+        && (body.contains("stream_options") || body.contains("include_usage"))
+}
+
+/// The model rejects `max_tokens` and names its replacement.
+fn wants_max_completion_tokens(status: reqwest::StatusCode, msg: &str) -> bool {
+    status == reqwest::StatusCode::BAD_REQUEST && msg.contains("max_completion_tokens")
+}
+
+/// OpenAI's 400 for a reasoning model that hit the token cap mid-answer.
+fn is_output_limit_reached(status: reqwest::StatusCode, msg: &str) -> bool {
+    status == reqwest::StatusCode::BAD_REQUEST && msg.contains("output limit was reached")
 }
 
 /// Parse a provider's error body into the most specific message available.
@@ -2097,6 +2485,65 @@ mod tests {
         assert_eq!(turn.usage.unwrap().total_tokens, 5);
     }
 
+    fn bad_request(message: &str) -> String {
+        let body = serde_json::json!({ "error": { "message": message } }).to_string();
+        format!(
+            "HTTP/1.1 400 Bad Request\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+            body.len()
+        )
+    }
+
+    #[tokio::test]
+    async fn stream_options_requested_then_dropped_when_rejected() {
+        let (url, _server, bodies) = spawn_recording_server(vec![
+            bad_request("Unknown parameter: 'stream_options'"),
+            sse_ok("one"),
+            sse_ok("two"),
+        ]);
+        let c = ChatClient::new(&url, "k", &Default::default(), None, "openai").expect("client");
+        for want in ["one", "two"] {
+            let turn = c
+                .stream_chat("m", &[Message::user("hi")], &[], |_| {}, None)
+                .await
+                .expect("turn");
+            assert_eq!(turn.content, want);
+        }
+        let bodies = bodies.lock().unwrap();
+        assert!(bodies[0].contains("\"include_usage\":true"));
+        assert!(!bodies[1].contains("stream_options"));
+        assert!(
+            !bodies[2].contains("stream_options"),
+            "rejection is remembered"
+        );
+    }
+
+    const MAX_TOKENS_REJECTED: &str = "Unsupported parameter: 'max_tokens' is not supported with this model. Use 'max_completion_tokens' instead.";
+
+    #[tokio::test]
+    async fn probe_switches_to_max_completion_tokens() {
+        let (url, _server, bodies) =
+            spawn_recording_server(vec![bad_request(MAX_TOKENS_REJECTED), sse_ok("pong")]);
+        let c = ChatClient::new(&url, "k", &Default::default(), None, "openai").expect("client");
+        c.probe_chat("m").await.expect("probe passes");
+        let bodies = bodies.lock().unwrap();
+        assert!(bodies[0].contains("\"max_tokens\""));
+        assert!(bodies[1].contains("\"max_completion_tokens\""));
+        assert!(!bodies[1].contains("\"max_tokens\""));
+    }
+
+    #[tokio::test]
+    async fn probe_accepts_output_limit_but_not_other_errors() {
+        let (url, _server) = spawn_canned_server(vec![
+            bad_request(MAX_TOKENS_REJECTED),
+            bad_request("Could not finish the message because max_tokens or model output limit was reached."),
+            bad_request("invalid model"),
+        ]);
+        let c = ChatClient::new(&url, "k", &Default::default(), None, "openai").expect("client");
+        c.probe_chat("m").await.expect("limit reached means it ran");
+        let err = c.probe_chat("m").await.expect_err("bad model still fails");
+        assert!(err.to_string().contains("invalid model"));
+    }
+
     #[tokio::test]
     async fn stops_after_finish_reason_without_waiting_for_eof() {
         let url = spawn_open_stream_server();
@@ -2215,6 +2662,127 @@ mod tests {
             reqwest::StatusCode::INTERNAL_SERVER_ERROR,
             "\"auto\" tool choice requires --enable-auto-tool-choice"
         ));
+    }
+
+    fn http_reply(status: &str, ctype: &str, body: &str) -> String {
+        format!(
+            "HTTP/1.1 {status}\r\nContent-Type: {ctype}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+            body.len()
+        )
+    }
+
+    fn responses_sse(events: &[serde_json::Value]) -> String {
+        let body: String = events.iter().map(|e| format!("data: {e}\n\n")).collect();
+        http_reply("200 OK", "text/event-stream", &body)
+    }
+
+    fn use_responses_error() -> String {
+        http_reply(
+            "400 Bad Request",
+            "application/json",
+            r#"{"error":{"message":"Function tools with reasoning_effort are not supported in /v1/chat/completions. Please use /v1/responses instead."}}"#,
+        )
+    }
+
+    #[tokio::test]
+    async fn responses_fallback_runs_tools_and_is_remembered() {
+        use serde_json::json;
+        let (url, server, bodies) = spawn_recording_server(vec![
+            use_responses_error(),
+            responses_sse(&[
+                json!({"type":"response.output_item.done","item":{"type":"reasoning","id":"rs_1","summary":[],"encrypted_content":"BLOB"}}),
+                json!({"type":"response.output_item.done","item":{"type":"function_call","call_id":"c1","name":"list_dir","arguments":"{}","status":"completed"}}),
+                json!({"type":"response.completed","response":{"usage":{"input_tokens":10,"output_tokens":4,"total_tokens":14,"output_tokens_details":{"reasoning_tokens":3}}}}),
+            ]),
+            responses_sse(&[
+                json!({"type":"response.output_text.delta","delta":"do"}),
+                json!({"type":"response.output_text.delta","delta":"ne"}),
+                json!({"type":"response.completed","response":{}}),
+            ]),
+        ]);
+        let c = ChatClient::new(&url, "k", &Default::default(), None, "openai").expect("client");
+        let tool = ToolDef {
+            r#type: "function",
+            function: FunctionDef {
+                name: "list_dir".into(),
+                description: "List files".into(),
+                parameters: json!({"type":"object","properties":{}}),
+            },
+        };
+        let mut history = vec![Message::user("hi")];
+        let turn = c
+            .stream_chat("m", &history, std::slice::from_ref(&tool), |_| {}, None)
+            .await
+            .expect("falls back to responses");
+        assert_eq!(turn.tool_calls.len(), 1);
+        assert_eq!(turn.tool_calls[0].id, "c1");
+        assert_eq!(turn.finish_reason.as_deref(), Some("tool_calls"));
+        let usage = turn.usage.expect("usage");
+        assert_eq!((usage.prompt_tokens, usage.total_tokens), (10, 14));
+
+        history.push(Message::assistant_with_tools(turn.tool_calls, None));
+        history.push(Message::tool_result("c1", "a.txt"));
+        let turn = c
+            .stream_chat("m", &history, &[tool], |_| {}, None)
+            .await
+            .expect("second turn");
+        assert_eq!(turn.content, "done");
+
+        server.join().expect("server finished");
+        let bodies = bodies.lock().unwrap();
+        assert!(bodies[0].starts_with("POST /v1/chat/completions"));
+        assert!(bodies[1].starts_with("POST /v1/responses"));
+        assert!(bodies[2].starts_with("POST /v1/responses"));
+
+        let input = responses_input(&history, Some("m"));
+        let kinds: Vec<_> = input
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|i| i["type"].as_str().unwrap_or("message"))
+            .collect();
+        assert_eq!(
+            kinds,
+            [
+                "message",
+                "reasoning",
+                "function_call",
+                "function_call_output"
+            ]
+        );
+        // Reasoning blobs never reach another model or a chat endpoint.
+        assert!(!responses_input(&history, Some("other"))
+            .to_string()
+            .contains("BLOB"));
+        assert!(!chat_messages(&history)
+            .unwrap()
+            .to_string()
+            .contains("BLOB"));
+    }
+
+    #[tokio::test]
+    async fn responses_failures_and_truncation_are_errors() {
+        use serde_json::json;
+        for (event, expected) in [
+            (
+                json!({"type":"response.failed","response":{"error":{"message":"boom"}}}),
+                "boom",
+            ),
+            (
+                json!({"type":"response.output_text.delta","delta":"half"}),
+                "truncated",
+            ),
+        ] {
+            let (url, server) =
+                spawn_canned_server(vec![use_responses_error(), responses_sse(&[event])]);
+            let c = ChatClient::new(&url, "k", &Default::default(), None, "openai").unwrap();
+            let err = c
+                .stream_chat("m", &[Message::user("hi")], &[], |_| {}, None)
+                .await
+                .expect_err("must fail");
+            assert!(err.to_string().contains(expected), "{err}");
+            server.join().expect("server finished");
+        }
     }
 
     #[tokio::test]

@@ -59,19 +59,52 @@ fn normalize_url(url: &str) -> String {
     url.trim().trim_end_matches('/').to_ascii_lowercase()
 }
 
-/// Load the catalog from a fresh cache, or fetch it and refresh the cache.
-/// A stale cache is used when the network fails; the picker must still work.
+static REFRESHING: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Load the catalog from cache instantly. A stale or missing cache is
+/// refreshed on a detached thread so `/model` never waits on models.dev.
 pub async fn load() -> Option<Catalog> {
-    let cached = read_cache();
-    if cached.as_ref().is_some_and(|(_, fresh)| *fresh) {
-        return cached.map(|(catalog, _)| catalog);
-    }
-    match fetch().await {
-        Some((bytes, catalog)) => {
-            write_cache(&bytes);
+    match read_cache() {
+        Some((catalog, fresh)) => {
+            if !fresh {
+                refresh_in_background();
+            }
             Some(catalog)
         }
-        None => cached.map(|(catalog, _)| catalog),
+        None => {
+            refresh_in_background();
+            None
+        }
+    }
+}
+
+fn refresh_in_background() {
+    use std::sync::atomic::Ordering;
+    if REFRESHING.swap(true, Ordering::AcqRel) {
+        return;
+    }
+    let spawned = std::thread::Builder::new()
+        .name("models-catalog-refresh".into())
+        .spawn(|| {
+            struct Reset;
+            impl Drop for Reset {
+                fn drop(&mut self) {
+                    REFRESHING.store(false, Ordering::Release);
+                }
+            }
+            let _reset = Reset;
+            let Ok(rt) = tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+            else {
+                return;
+            };
+            if let Some((bytes, _)) = rt.block_on(fetch()) {
+                write_cache(&bytes);
+            }
+        });
+    if spawned.is_err() {
+        REFRESHING.store(false, Ordering::Release);
     }
 }
 

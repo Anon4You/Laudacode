@@ -328,6 +328,7 @@ async fn run_inspect_script(payload: String) -> Result<String> {
             .stdout(std::process::Stdio::piped())
             .stderr(std::process::Stdio::piped())
             .kill_on_drop(true);
+        crate::child_env::scrub_secrets(&mut cmd);
         let output = match tokio::time::timeout(remaining, cmd.output()).await {
             Ok(Ok(o)) => o,
             Ok(Err(e)) => {
@@ -463,6 +464,7 @@ fn command_for(
         .stdout(std::process::Stdio::null())
         .stderr(std::process::Stdio::piped())
         .kill_on_drop(true);
+    crate::child_env::scrub_secrets(&mut cmd);
     cmd
 }
 

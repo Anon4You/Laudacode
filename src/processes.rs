@@ -117,6 +117,7 @@ impl Process {
         let mut cmd = tokio::process::Command::new(&prepared.program);
         cmd.args(&prepared.args).current_dir(cwd).kill_on_drop(true);
         prepared.apply_env(&mut cmd);
+        crate::child_env::scrub_secrets(&mut cmd);
         let stdout_buf = OutBuf::default();
         let stderr_buf = OutBuf::default();
         let mut readers = Vec::new();
@@ -568,6 +569,28 @@ mod tests {
         assert!(pm.send_input(id, "", true).await.is_ok());
         assert!(pm.send_input(id, "more", false).await.is_err());
         pm.stop(id).await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn started_process_does_not_inherit_api_key_env() {
+        let name = "LAUDACODE_TEST_PROC_API_KEY";
+        std::env::set_var(name, "top-secret-value");
+        let mut pm = ProcessManager::default();
+        let cwd = std::env::temp_dir();
+        let id = pm
+            .start(
+                "sleep 0.2; printf '%s' \"${LAUDACODE_TEST_PROC_API_KEY:-unset}\"",
+                &cwd,
+                false,
+            )
+            .await
+            .unwrap();
+        tokio::time::sleep(std::time::Duration::from_millis(450)).await;
+        let s = pm.poll(id).await.unwrap();
+        std::env::remove_var(name);
+        assert!(!s.contains("top-secret-value"), "{s}");
+        assert!(s.contains("unset"), "{s}");
+        pm.stop(id).await.ok();
     }
 
     #[tokio::test]

@@ -83,7 +83,12 @@ impl UiSink for TermUi {
                     let obj = serde_json::json!({ "type": "tool_start", "tool": name, "detail": summary });
                     println!("{obj}");
                 }
-                AgentEvent::ToolDone { name, ok, preview } => {
+                AgentEvent::ToolDone {
+                    name,
+                    ok,
+                    preview,
+                    ..
+                } => {
                     let obj = serde_json::json!({ "type": "tool_done", "tool": name, "ok": ok, "preview": preview });
                     println!("{obj}");
                 }
@@ -105,6 +110,9 @@ impl UiSink for TermUi {
                     let obj = serde_json::json!({ "type": "plan", "steps": todos });
                     println!("{obj}");
                 }
+                // Display-only; JSON consumers get real usage or nothing.
+                AgentEvent::ContextEstimate(_) => {}
+                AgentEvent::ToolOutput { .. } => {}
                 AgentEvent::Notice(msg) => {
                     let obj = serde_json::json!({ "type": "notice", "message": msg });
                     println!("{obj}");
@@ -568,10 +576,20 @@ impl UiSink for SubBridge {
                 name: format!("{}{}", self.prefix, name),
                 summary,
             },
-            AgentEvent::ToolDone { name, ok, preview } => AgentEvent::ToolDone {
+            AgentEvent::ToolOutput { name, chunk } => AgentEvent::ToolOutput {
+                name: format!("{}{}", self.prefix, name),
+                chunk,
+            },
+            AgentEvent::ToolDone {
+                name,
+                ok,
+                preview,
+                output,
+            } => AgentEvent::ToolDone {
                 name: format!("{}{}", self.prefix, name),
                 ok,
                 preview,
+                output,
             },
             other => other,
         };
@@ -875,30 +893,25 @@ fn worker_main(
                 let active_name = app.active.name.clone();
 
                 // Built-in keyless providers are always one pick away, even
-                // when they were never written to the config file.
-                let mut free: Vec<(String, Vec<String>)> = Vec::new();
+                // when they were never written to the config file. They share
+                // the same disk cache as configured providers.
+                let cache = crate::model_cache::ModelCache::load();
+                let mut stale: Vec<Provider> = Vec::new();
+                let mut free_pending: Vec<(String, Provider)> = Vec::new();
+                let mut free_models: std::collections::BTreeMap<String, Vec<String>> =
+                    std::collections::BTreeMap::new();
                 for name in ["aitopia", "powerbrain"] {
                     let Some(p) = crate::config::builtin_provider(name) else {
                         continue;
                     };
-                    let mut models = match ChatClient::new(
-                        &p.base_url,
-                        &p.api_key,
-                        &p.headers,
-                        None,
-                        &p.kind,
-                    ) {
-                        Ok(mut client) => {
-                            client.set_max_retries(1);
-                            rt.block_on(client.list_models()).unwrap_or_default()
+                    match cache.get(&p.kind, &p.base_url) {
+                        Some((models, fresh)) => {
+                            if !fresh {
+                                stale.push(p.clone());
+                            }
+                            free_models.insert(name.into(), models);
                         }
-                        Err(_) => Vec::new(),
-                    };
-                    if active_name == name && !models.iter().any(|m| m == &current) {
-                        models.insert(0, current.clone());
-                    }
-                    if !models.is_empty() {
-                        free.push((name.into(), models));
+                        None => free_pending.push((name.into(), p)),
                     }
                 }
 
@@ -931,54 +944,99 @@ fn worker_main(
                     let active = providers.remove(i);
                     providers.insert(0, active);
                 }
+                let meta: Vec<(String, String, String)> = providers
+                    .iter()
+                    .map(|(name, p)| (name.clone(), p.base_url.clone(), p.model.clone()))
+                    .collect();
 
-                let jobs = providers.into_iter().map(|(name, p)| {
-                    let base_url = p.base_url.clone();
-                    async move {
-                        let fallback = p.model.clone();
-                        let result = match ChatClient::new(
-                            &p.base_url,
-                            &p.api_key,
-                            &p.headers,
-                            None,
-                            &p.kind,
-                        ) {
-                            Ok(mut client) => {
-                                // One retry is enough for a catalog peek; the
-                                // picker must not wait out six backoffs per
-                                // provider, nor hang on one stalled endpoint.
-                                client.set_max_retries(1);
-                                match tokio::time::timeout(
-                                    std::time::Duration::from_secs(6),
-                                    client.list_models(),
-                                )
-                                .await
-                                {
-                                    Ok(result) => result,
-                                    Err(_) => Err(anyhow::anyhow!("catalog request timed out")),
+                // Cached lists open instantly. Only providers with no cache
+                // entry block; stale entries are shown now and refreshed on a
+                // background thread for the next open.
+                let mut results: std::collections::BTreeMap<
+                    String,
+                    std::result::Result<Vec<String>, String>,
+                > = std::collections::BTreeMap::new();
+                let mut to_fetch: Vec<(String, Provider)> = Vec::new();
+                for (name, p) in &providers {
+                    match cache.get(&p.kind, &p.base_url) {
+                        Some((models, true)) => {
+                            results.insert(name.clone(), Ok(models));
+                        }
+                        Some((models, false)) => {
+                            results.insert(name.clone(), Ok(models));
+                            stale.push(p.clone());
+                        }
+                        None => to_fetch.push((name.clone(), p.clone())),
+                    }
+                }
+                if !stale.is_empty() {
+                    std::thread::spawn(move || {
+                        let Ok(rt) = tokio::runtime::Builder::new_current_thread()
+                            .enable_all()
+                            .build()
+                        else {
+                            return;
+                        };
+                        rt.block_on(async {
+                            let fetched = futures_util::future::join_all(
+                                stale.iter().map(fetch_provider_models),
+                            )
+                            .await;
+                            for (p, result) in stale.iter().zip(fetched) {
+                                if let Ok(models) = result {
+                                    crate::model_cache::put(&p.kind, &p.base_url, &models);
                                 }
                             }
-                            Err(e) => Err(e),
-                        };
-                        (name, base_url, fallback, result)
-                    }
-                });
+                        });
+                    });
+                }
                 // Fetch models.dev in parallel: it carries hidden/aliased ids
                 // that provider /models endpoints leave out.
-                let (fetched, catalog) = rt.block_on(async {
+                let (fetched, free_fetched, catalog) = rt.block_on(async {
                     tokio::join!(
-                        futures_util::future::join_all(jobs),
+                        futures_util::future::join_all(to_fetch.into_iter().map(|(name, p)| async move {
+                            let result = fetch_provider_models(&p).await;
+                            (name, p, result)
+                        })),
+                        futures_util::future::join_all(free_pending.into_iter().map(|(name, p)| async move {
+                            let result = fetch_provider_models(&p).await;
+                            (name, p, result)
+                        })),
                         crate::catalog::load()
                     )
                 });
+                for (name, p, result) in fetched {
+                    if let Ok(models) = &result {
+                        crate::model_cache::put(&p.kind, &p.base_url, models);
+                    }
+                    results.insert(name, result);
+                }
+                for (name, p, result) in free_fetched {
+                    if let Ok(models) = result {
+                        crate::model_cache::put(&p.kind, &p.base_url, &models);
+                        free_models.insert(name, models);
+                    }
+                }
+                let mut free: Vec<(String, Vec<String>)> = Vec::new();
+                for name in ["aitopia", "powerbrain"] {
+                    let Some(models) = free_models.get_mut(name) else {
+                        continue;
+                    };
+                    if active_name == name && !models.iter().any(|m| m == &current) {
+                        models.insert(0, current.clone());
+                    }
+                    if !models.is_empty() {
+                        free.push((name.into(), std::mem::take(models)));
+                    }
+                }
                 let catalog = catalog.unwrap_or_default();
-                let groups: Vec<(String, Vec<String>, bool)> = fetched
+                let groups: Vec<(String, Vec<String>, bool)> = meta
                     .into_iter()
-                    .map(|(name, base_url, fallback, result)| {
+                    .map(|(name, base_url, fallback)| {
                         let extra = catalog.models_for(&name, &base_url);
-                        let (models, catalog_ok) = match result {
-                            Ok(models) => (models, true),
-                            Err(_) => (Vec::new(), !extra.is_empty()),
+                        let (models, catalog_ok) = match results.remove(&name) {
+                            Some(Ok(models)) => (models, true),
+                            Some(Err(_)) | None => (Vec::new(), !extra.is_empty()),
                         };
                         let mut models = merge_models(models, extra);
                         models.truncate(MAX_MODEL_ROWS);
@@ -2349,10 +2407,10 @@ pub fn render_command_template(tpl: &str, args: &str, cwd: &std::path::Path) -> 
             break;
         };
         let cmd = &out[start + 2..start + 2 + rel_end];
-        let output = std::process::Command::new("sh")
-            .arg("-c")
-            .arg(cmd)
-            .current_dir(cwd)
+        let mut shell = std::process::Command::new("sh");
+        shell.arg("-c").arg(cmd).current_dir(cwd);
+        crate::child_env::scrub_secrets_sync(&mut shell);
+        let output = shell
             .output()
             .ok()
             .map(|o| {
@@ -2690,7 +2748,7 @@ impl App {
                         // Stage the command in the composer (args still
                         // editable) instead of running it blind.
                         let cmd = row.split(" · ").next().unwrap_or(row).trim();
-                        tui.input = format!("{cmd} ");
+                        tui.set_input(format!("{cmd} "));
                         tui.cursor_end();
                         tui.set_status(format!("{cmd} staged — add args, Enter to run"));
                     } else if let Some(agent) = sel.strip_prefix("agents:") {
@@ -3353,6 +3411,31 @@ impl App {
     }
 }
 
+/// Tools whose successful output is just the content the model asked for;
+/// showing it in the transcript is noise.
+/// Shell commands render as live command cells (including sub-agent prefixed
+/// names such as `[reviewer] run_command`).
+fn is_command_tool(name: &str) -> bool {
+    name == "run_command" || name.ends_with(" run_command")
+}
+
+fn is_read_tool(name: &str) -> bool {
+    let name = name.rsplit('/').next().unwrap_or(name);
+    matches!(
+        name,
+        "read_file"
+            | "list_dir"
+            | "grep"
+            | "glob"
+            | "find_symbol"
+            | "outline_symbols"
+            | "ast_query"
+            | "semantic_search"
+            | "memory"
+            | "lsp"
+    )
+}
+
 /// Apply one worker event to the transcript.
 fn apply_worker_event(tui: &mut Tui, ev: WorkerEvent) {
     match ev {
@@ -3361,19 +3444,50 @@ fn apply_worker_event(tui: &mut Tui, ev: WorkerEvent) {
             tui.push_stream_text(&d);
         }
         WorkerEvent::Ev(AgentEvent::Reasoning(d)) => {
-            tui.set_busy(true, "reasoning");
+            tui.set_busy(true, "thinking");
             tui.push_reasoning_text(&d);
         }
         WorkerEvent::Ev(AgentEvent::ToolStart { name, summary }) => {
             tui.clear_status();
             tui.set_busy(true, format!("running {name}"));
-            tui.push(Entry::ToolCall { name, summary });
+            if is_command_tool(&name) {
+                tui.push_command(&summary);
+            } else if name != "update_plan" {
+                tui.push(Entry::ToolCall { name, summary });
+            }
         }
-        WorkerEvent::Ev(AgentEvent::ToolDone { name, ok, preview }) => {
+        WorkerEvent::Ev(AgentEvent::ToolOutput { chunk, .. }) => {
+            tui.push_command_output(&chunk);
+        }
+        WorkerEvent::Ev(AgentEvent::ToolDone {
+            name,
+            ok,
+            preview,
+            output,
+        }) => {
             if ok {
                 tui.set_busy(true, "working");
             }
-            tui.push(Entry::ToolResult { name, ok, preview });
+            // Live shell commands finish in place; their cell already carries
+            // the streamed output. Everything else appends a result row.
+            if is_command_tool(&name) && tui.finish_command(ok, &preview, &output) {
+                // done
+            } else if name != "update_plan" {
+                // Successful reads/searches add no value to the transcript; the
+                // full output stays in Ctrl+O if it is ever needed.
+                let preview = if ok && is_read_tool(&name) {
+                    String::new()
+                } else {
+                    preview
+                };
+                tui.push(Entry::ToolResult {
+                    name,
+                    ok,
+                    preview,
+                    output,
+                    expanded: false,
+                });
+            }
         }
         WorkerEvent::Ev(AgentEvent::ToolEdit { name, files }) => {
             // Rendered inline, colored: the transcript stays the main view.
@@ -3385,8 +3499,13 @@ fn apply_worker_event(tui: &mut Tui, ev: WorkerEvent) {
             tui.dash.record_usage(u.prompt_tokens, u.completion_tokens);
             tui.set_status(format!("ctx {} tok", u.prompt_tokens));
         }
+        WorkerEvent::Ev(AgentEvent::ContextEstimate(used)) => {
+            tui.set_usage_estimate(used);
+            tui.set_status(format!("ctx ~{used} tok (estimated)"));
+        }
         WorkerEvent::Ev(AgentEvent::Todo(todos)) => {
             tui.dash.set_plan(&todos);
+            tui.set_plan(&todos);
             let done = todos.iter().filter(|t| t.status == "completed").count();
             tui.set_status(format!("plan {done}/{}", todos.len()));
         }
@@ -3525,6 +3644,8 @@ pub fn transcript_entries(messages: &[Message]) -> Vec<Entry> {
                     name,
                     ok: !failed,
                     preview: body.lines().take(4).collect::<Vec<_>>().join("\n"),
+                    output: body.chars().take(8000).collect(),
+                    expanded: false,
                 });
             }
             _ => {} // system prompts stay invisible
@@ -3701,7 +3822,7 @@ fn handle_slash(tui: &mut Tui, cmd: &Sender<WorkerCmd>, line: &str) -> bool {
             // Searchable picker, not a wall of text: picking a command
             // stages it in the composer (custom commands included).
             tui.push(Entry::Info(
-                "@file attach a file · #note save a memory · !<cmd> run shell · ctrl+o tool output · esc interrupt"
+                "@file attach a file · #note save a memory · !<cmd> run shell · ctrl+o expand · ? help · esc interrupt"
                     .into(),
             ));
             let items = tui
@@ -4137,7 +4258,7 @@ fn apply_skill_selection(tui: &mut Tui, skill: &str) {
         .to_string();
     let phrase = format!("Use the '{name}' skill — ");
     if tui.input.trim().is_empty() {
-        tui.input = phrase;
+        tui.set_input(phrase);
     } else {
         if !tui.input.ends_with(' ') {
             tui.input.push(' ');
@@ -4157,7 +4278,7 @@ fn apply_agent_selection(tui: &mut Tui, name: &str) {
     let name = name.split(" · ").next().unwrap_or(name).trim();
     let phrase = format!("Delegate to the {name} agent: ");
     if tui.input.trim().is_empty() {
-        tui.input = phrase;
+        tui.set_input(phrase);
     } else {
         if !tui.input.ends_with(' ') {
             tui.input.push(' ');
@@ -4693,6 +4814,18 @@ fn model_picker_row(
 /// Build the grouped model picker: recent choices first, then the two
 /// built-in free providers, then every configured provider. Headers are
 /// non-selectable; the wire value hides the provider/model split from the UI.
+/// Fetch one provider's `/models` list with a short catalog budget: one retry
+/// and a hard timeout so a dead provider cannot stall the picker.
+async fn fetch_provider_models(p: &Provider) -> std::result::Result<Vec<String>, String> {
+    let mut client = ChatClient::new(&p.base_url, &p.api_key, &p.headers, None, &p.kind)
+        .map_err(|e| format!("{e:#}"))?;
+    client.set_max_retries(1);
+    match tokio::time::timeout(std::time::Duration::from_secs(6), client.list_models()).await {
+        Ok(result) => result.map_err(|e| format!("{e:#}")),
+        Err(_) => Err("catalog request timed out".into()),
+    }
+}
+
 fn model_picker_rows(
     active_provider: &str,
     active_model: &str,
@@ -5115,7 +5248,7 @@ pub fn edit_provider_flow(cfg: &mut Config, name: &str) -> Result<()> {
     cfg.providers.insert(name.to_string(), updated);
     cfg.save()?;
     println!(
-        "· updated '{name}' (key stays in {})",
+        "· updated '{name}' (key stays in the encrypted vault next to {})",
         Config::toml_path().display()
     );
     Ok(())
@@ -5561,7 +5694,7 @@ mod tests {
 
         // And it appends to an existing draft rather than clobbering it.
         let mut tui = Tui::new();
-        tui.input = "also".into();
+        tui.set_input("also");
         tui.cursor_end();
         apply_agent_selection(&mut tui, "tester");
         assert_eq!(tui.input, "also Delegate to the tester agent: ");
@@ -5822,6 +5955,58 @@ mod tests {
         assert!(rows.iter().any(|r| r.label == "/skills"), "help must list /skills");
         assert!(rows.iter().any(|r| r.label == "/update"), "help must list /update");
         assert!(rows.iter().any(|r| r.label == "/debug"), "help must list /debug");
+    }
+
+    #[test]
+    fn live_command_events_update_one_cell_and_close_thoughts() {
+        let mut tui = Tui::new();
+        apply_worker_event(&mut tui, WorkerEvent::Ev(AgentEvent::Reasoning("plan".into())));
+        apply_worker_event(
+            &mut tui,
+            WorkerEvent::Ev(AgentEvent::ToolStart {
+                name: "run_command".into(),
+                summary: "$ echo hi".into(),
+            }),
+        );
+        apply_worker_event(
+            &mut tui,
+            WorkerEvent::Ev(AgentEvent::ToolOutput {
+                name: "run_command".into(),
+                chunk: "hi\n".into(),
+            }),
+        );
+        assert!(matches!(
+            &tui.entries[0],
+            Entry::Reasoning(th) if th.done.is_some() && !th.expanded
+        ));
+        match tui.entries.last() {
+            Some(Entry::Command {
+                output, status, ..
+            }) => {
+                assert_eq!(output, "hi\n");
+                assert!(status.is_none());
+            }
+            other => panic!("expected running command cell, got {other:?}"),
+        }
+        apply_worker_event(
+            &mut tui,
+            WorkerEvent::Ev(AgentEvent::ToolDone {
+                name: "run_command".into(),
+                ok: true,
+                preview: "[exit: 0]\nhi".into(),
+                output: "[exit: 0]\n--- stdout ---\nhi\n".into(),
+            }),
+        );
+        assert_eq!(tui.entries.len(), 2, "command result stays in one cell");
+        match tui.entries.last() {
+            Some(Entry::Command {
+                status, output, ..
+            }) => {
+                assert_eq!(*status, Some(true));
+                assert!(output.contains("hi"), "{output:?}");
+            }
+            other => panic!("expected finished command cell, got {other:?}"),
+        }
     }
 
     #[test]

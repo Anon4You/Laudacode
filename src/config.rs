@@ -2,7 +2,7 @@ use anyhow::{anyhow, bail, Context, Result};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 use std::fs;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
 pub struct RecentModel {
@@ -14,7 +14,8 @@ pub struct RecentModel {
 pub struct Provider {
     #[serde(default)]
     pub base_url: String,
-    #[serde(default)]
+    /// Loaded from the encrypted vault, never written to the config file.
+    #[serde(default, skip_serializing)]
     pub api_key: String,
     /// Transport kind. "openai" (default) is the OpenAI-compatible client;
     /// "aitopia" and "powerbrain" are built-in free providers
@@ -347,22 +348,49 @@ impl Config {
         if let Ok(p) = std::env::var("LAUDACODE_CONFIG") {
             let path = PathBuf::from(p);
             if path.exists() {
-                return Self::read_from(&path);
+                return Self::load_from(&path);
             }
             return Ok(Self::default());
         }
         let t = Self::toml_path();
         let j = Self::json_path();
         if t.exists() {
-            return Self::read_from(&t);
+            return Self::load_from(&t);
         }
         if j.exists() {
-            return Self::read_from(&j);
+            return Self::load_from(&j);
         }
         Ok(Self::default())
     }
 
-    fn read_from(path: &PathBuf) -> Result<Self> {
+    fn load_from(path: &Path) -> Result<Self> {
+        let mut cfg = Self::read_from(path)?;
+        // Older configs kept keys inline. Import them into the encrypted
+        // vault and rewrite the file without plaintext keys.
+        let legacy: Vec<(String, String)> = cfg
+            .providers
+            .iter()
+            .filter(|(_, p)| !p.api_key.is_empty())
+            .map(|(name, p)| (name.clone(), p.api_key.clone()))
+            .collect();
+        if !legacy.is_empty() {
+            crate::secrets::import(legacy)
+                .with_context(|| format!("importing API keys from {}", path.display()))?;
+            Self::write_path(path, &cfg)
+                .with_context(|| format!("removing plaintext API keys from {}", path.display()))?;
+        }
+        let keys = crate::secrets::load_all().context("reading encrypted API-key store")?;
+        for (name, p) in &mut cfg.providers {
+            if p.api_key.is_empty() {
+                if let Some(k) = keys.get(name) {
+                    p.api_key = k.clone();
+                }
+            }
+        }
+        Ok(cfg)
+    }
+
+    fn read_from(path: &Path) -> Result<Self> {
         let raw = fs::read_to_string(path)
             .with_context(|| format!("reading config {}", path.display()))?;
         match path.extension().and_then(|e| e.to_str()) {
@@ -374,7 +402,6 @@ impl Config {
     }
 
     pub fn save(&self) -> Result<()> {
-        use std::io::Write;
         let dir = Self::dir();
         fs::create_dir_all(&dir).context("creating config directory")?;
         #[cfg(unix)]
@@ -383,26 +410,40 @@ impl Config {
             fs::set_permissions(&dir, fs::Permissions::from_mode(0o700))
                 .context("restricting config directory permissions")?;
         }
+        let keys: BTreeMap<String, String> = self
+            .providers
+            .iter()
+            .filter(|(_, p)| !p.api_key.is_empty())
+            .map(|(name, p)| (name.clone(), p.api_key.clone()))
+            .collect();
+        crate::secrets::sync(&keys).context("saving API keys")?;
         // Preserve whichever format already exists; default to TOML.
         let json_exists = Self::json_path().exists();
         let toml_exists = Self::toml_path().exists();
-        let use_json = json_exists && !toml_exists;
-        let path = if use_json {
+        let path = if json_exists && !toml_exists {
             Self::json_path()
         } else {
             Self::toml_path()
         };
+        Self::write_path(&path, self)
+    }
+
+    fn write_path(path: &Path, cfg: &Config) -> Result<()> {
+        use std::io::Write;
+        let dir = path.parent().unwrap_or_else(|| Path::new("."));
+        fs::create_dir_all(dir).context("creating config directory")?;
+        let use_json = path.extension().and_then(|e| e.to_str()) == Some("json");
         let raw = if use_json {
-            serde_json::to_string_pretty(self)?.into_bytes()
+            serde_json::to_string_pretty(cfg)?.into_bytes()
         } else {
             let mut s = String::from(
-                "# Laudacode config — managed by /provider commands\n# Edit freely.\n\n",
+                "# Laudacode config — managed by /provider commands\n# Edit freely.\n# API keys live in the encrypted secrets vault next to this file.\n\n",
             );
-            s.push_str(&toml::to_string_pretty(self)?);
+            s.push_str(&toml::to_string_pretty(cfg)?);
             s.into_bytes()
         };
-        // The file holds API keys. Write a private temp file and rename it
-        // into place so a crash cannot leave a truncated config behind.
+        // Write a private temp file and rename it into place so a crash cannot
+        // leave a truncated config behind.
         let stamp = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
             .map(|d| d.as_nanos())
@@ -424,7 +465,7 @@ impl Config {
                 .with_context(|| format!("writing temporary config {}", tmp.display()))?;
             file.sync_all()
                 .with_context(|| format!("syncing temporary config {}", tmp.display()))?;
-            fs::rename(&tmp, &path)
+            fs::rename(&tmp, path)
                 .with_context(|| format!("replacing config {}", path.display()))?;
             Ok(())
         })();
@@ -1103,6 +1144,88 @@ mod tests {
         assert!(raw.contains("[[recent_models]]"));
         let back: Config = toml::from_str(&raw).unwrap();
         assert_eq!(back.recent_models, cfg.recent_models);
+    }
+
+    #[test]
+    fn api_keys_live_in_the_encrypted_vault_not_the_config_file() {
+        let _g = env_lock();
+        let dir = std::env::temp_dir().join(format!("lc-vault-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        std::env::set_var("LAUDACODE_CONFIG_DIR", &dir);
+        let secret = "sk-super-secret-value-123456";
+
+        let mut cfg = Config::default();
+        cfg.providers.insert(
+            "p".into(),
+            Provider {
+                base_url: "https://example.test/v1".into(),
+                api_key: secret.into(),
+                model: "m".into(),
+                ..Default::default()
+            },
+        );
+        cfg.save().unwrap();
+
+        let raw = std::fs::read_to_string(Config::toml_path()).unwrap();
+        assert!(!raw.contains(secret), "plaintext key leaked to config:\n{raw}");
+        assert!(
+            !raw.contains("api_key"),
+            "config still has an api_key field:\n{raw}"
+        );
+        let vault = std::fs::read(dir.join("secrets.enc")).unwrap();
+        assert!(
+            !vault.windows(secret.len()).any(|w| w == secret.as_bytes()),
+            "vault is not encrypted"
+        );
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            for name in ["secrets.enc", "secrets.key", "config.toml"] {
+                let mode = std::fs::metadata(dir.join(name))
+                    .unwrap()
+                    .permissions()
+                    .mode()
+                    & 0o777;
+                assert_eq!(mode, 0o600, "{name} is not owner-only");
+            }
+        }
+        let back = Config::load().unwrap();
+        assert_eq!(back.providers["p"].api_key, secret);
+        assert_eq!(back.providers["p"].model, "m");
+
+        std::fs::remove_dir_all(&dir).ok();
+        std::env::remove_var("LAUDACODE_CONFIG_DIR");
+    }
+
+    #[test]
+    fn legacy_plaintext_api_keys_migrate_into_the_vault() {
+        let _g = env_lock();
+        let dir = std::env::temp_dir().join(format!("lc-migrate-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        std::env::set_var("LAUDACODE_CONFIG_DIR", &dir);
+        std::env::remove_var("OPENAI_API_KEY");
+        let secret = "legacy-sk-key-abcdef";
+        let legacy = format!(
+            "[providers.p]\nbase_url = \"https://legacy.test/v1\"\napi_key = \"{secret}\"\nmodel = \"old\"\n"
+        );
+        std::fs::write(Config::toml_path(), legacy).unwrap();
+
+        let cfg = Config::load().unwrap();
+        assert_eq!(cfg.providers["p"].api_key, secret);
+        let raw = std::fs::read_to_string(Config::toml_path()).unwrap();
+        assert!(!raw.contains(secret), "legacy key stayed in config:\n{raw}");
+        assert!(raw.contains("https://legacy.test/v1"));
+        assert!(dir.join("secrets.enc").exists());
+        assert_eq!(
+            Config::load().unwrap().providers["p"].api_key,
+            secret,
+            "migrated key must still load on the next run"
+        );
+
+        std::fs::remove_dir_all(&dir).ok();
+        std::env::remove_var("LAUDACODE_CONFIG_DIR");
     }
 
     #[test]

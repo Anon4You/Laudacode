@@ -151,6 +151,9 @@ impl Permissions {
     /// Defaults applied even with an empty `[permission]` section: secret
     /// material must not be readable by the model unless explicitly allowed.
     pub fn secret_guard(path: &str) -> Option<Rule> {
+        if crate::secrets::is_protected_path(path) {
+            return Some(Rule::Deny);
+        }
         let name = std::path::Path::new(path)
             .file_name()
             .and_then(|n| n.to_str())
@@ -293,6 +296,25 @@ mod tests {
         );
         assert_eq!(Permissions::secret_guard(".env.example"), None);
         assert_eq!(Permissions::secret_guard("main.rs"), None);
+    }
+
+    #[test]
+    fn laudacode_vault_and_config_paths_are_protected() {
+        let dir = crate::config::Config::dir();
+        assert_eq!(
+            Permissions::secret_guard(&dir.join("secrets.enc").to_string_lossy()),
+            Some(Rule::Deny)
+        );
+        assert_eq!(
+            Permissions::secret_guard(&dir.join("secrets.key").to_string_lossy()),
+            Some(Rule::Deny)
+        );
+        assert_eq!(
+            Permissions::secret_guard(&dir.join("config.toml").to_string_lossy()),
+            Some(Rule::Deny)
+        );
+        // Same basename elsewhere is unrelated (e.g. a project config).
+        assert_eq!(Permissions::secret_guard("/tmp/project/config.toml"), None);
     }
 
     #[test]

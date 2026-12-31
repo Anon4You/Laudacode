@@ -1,7 +1,9 @@
 # Laudacode example configuration
 # Copy to ~/.config/laudacode/config.toml and edit.
-# Environment variables (OPENAI_API_KEY, OPENAI_BASE_URL, OPENAI_MODEL)
-# override the active provider's values.
+# API keys are NOT stored here: add providers with `/provider add` (or
+# `laudacode provider add`), which keeps keys in the encrypted secrets vault
+# next to this file. Environment variables (OPENAI_API_KEY, OPENAI_BASE_URL,
+# OPENAI_MODEL) override the active provider's values.
 
 # Which provider to use by default
 active_provider = "openrouter"
@@ -74,82 +76,72 @@ approval_mode = "auto-edit"
 # allow_read  = ["/opt/toolchain", "~/.cargo"]     # mounted read-only
 # allow_write = ["/var/cache/build"]               # mounted read-write
 
+# Provider presets below show base URLs and model ids only. API keys are
+# not configured here — run `/provider add` (or `laudacode provider add`),
+# or use /provider edit <name> to set the key in the encrypted vault.
+# Configured providers are written here by Laudacode without keys.
+
 [providers.tokenrouter]
 base_url = "https://api.tokenrouter.com/v1"
-api_key  = "tr-xxxxxxxxxxxxxxxxxxxxxxxxxxxxxx"
 model    = "gpt-4o-mini"
 
 [providers.openrouter]
 base_url = "https://openrouter.ai/api/v1"
-api_key  = "sk-or-v1-xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx"
 model    = "openai/gpt-4o-mini"
 
 [providers.openai]
 base_url = "https://api.openai.com/v1"
-api_key  = "sk-xxxxxxxxxxxxxxxxxxxxxxxx"
 model    = "gpt-4o-mini"
 
 # Anthropic exposes an OpenAI-compatible layer:
 # https://api.anthropic.com/v1 (use a Claude model id + Anthropic key)
 [providers.anthropic]
 base_url = "https://api.anthropic.com/v1"
-api_key  = "sk-ant-xxxxxxxxxxxxxxxxxxxxxxxx"
 model    = "claude-sonnet-4-5"
 
 [providers.groq]
 base_url = "https://api.groq.com/openai/v1"
-api_key  = "gsk_xxxxxxxxxxxxxxxx"
 model    = "llama-3.3-70b-versatile"
 
 [providers.deepseek]
 base_url = "https://api.deepseek.com/v1"
-api_key  = "sk-xxxxxxxxxxxxxxxx"
 model    = "deepseek-chat"
 
 [providers.xai]
 base_url = "https://api.x.ai/v1"
-api_key  = "xai-xxxxxxxxxxxxxxxxxxxxxxxx"
 model    = "grok-4"
 
 [providers.mistral]
 base_url = "https://api.mistral.ai/v1"
-api_key  = "xxxxxxxxxxxxxxxxxxxxxxxx"
 model    = "mistral-large-latest"
 
 [providers.cerebras]
 base_url = "https://api.cerebras.ai/v1"
-api_key  = "csk-xxxxxxxxxxxxxxxxxxxxxxxx"
 model    = "llama3.3-70b"
 
 [providers.moonshot]
 base_url = "https://api.moonshot.ai/v1"
-api_key  = "sk-xxxxxxxxxxxxxxxx"
 model    = "kimi-k2-0905-preview"
 
 # Z.AI (Zhipu GLM models)
 [providers.zai]
 base_url = "https://api.z.ai/api/paas/v4"
-api_key  = "xxxxxxxxxxxxxxxx.xxxxxxxxxxxx"
 model    = "glm-4.6"
 
 [providers.novita]
 base_url = "https://api.novita.ai/v3/openai"
-api_key  = "sk_xxxxxxxxxxxxxxxxxxxxxxxx"
 model    = "deepseek/deepseek-v3-turbo"
 
 [providers.chutes]
 base_url = "https://llm.chutes.ai/v1"
-api_key  = "xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx"
 model    = "deepseek/deepseek-r1"
 
 [providers.ollama]
 base_url = "http://localhost:11434/v1"
-api_key  = "ollama"
 model    = "qwen2.5-coder:7b"
 
 [providers.ollamacloud]
 base_url = "https://ollama.com/v1"
-api_key  = "ollama-xxxxxxxxxxxxxxxx"
 model    = "qwen3-coder:32b"
 
 # ── Built-in free providers (no API key, kind set to the adapter) ──────────
@@ -159,13 +151,11 @@ model    = "qwen3-coder:32b"
 
 [providers.aitopia]
 base_url   = "https://extensions.aitopia.ai/ai/send"
-api_key    = ""
 kind       = "aitopia"
 model      = "AITOPIA"          # gpt-4o-mini class model
 
 [providers.powerbrain]
 base_url   = "https://powerbrainai.com/app/backend/api/api.php"
-api_key    = ""
 kind       = "powerbrain"
 model      = "gpt-5"
 

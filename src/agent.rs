@@ -42,11 +42,16 @@ pub enum AgentEvent {
     Reasoning(String),
     /// A tool call is starting.
     ToolStart { name: String, summary: String },
+    /// Live output chunk from a running command (streamed to the transcript).
+    ToolOutput { name: String, chunk: String },
     /// A tool finished; `preview` carries a short excerpt of its output.
     ToolDone {
         name: String,
         ok: bool,
+        /// Short excerpt shown in the transcript.
         preview: String,
+        /// Full (capped) output for the expand view.
+        output: String,
     },
     /// A tool mutated files — UI renders these as colored diffs.
     ToolEdit {
@@ -55,11 +60,31 @@ pub enum AgentEvent {
     },
     /// Token usage from the last request.
     Usage(Usage),
+    /// Estimated context size, sent when the provider reported no usage.
+    ContextEstimate(u64),
     /// Transient provider condition (rate-limit retry, upstream hiccup) —
     /// shown to the user, never sent to the model.
     Notice(String),
     /// The agent wrote a fresh todo list.
     Todo(Vec<tools::TodoItem>),
+}
+
+/// Short transcript preview of a finished tool's output. Success keeps six
+/// trimmed non-empty lines; failure keeps the first 600 characters.
+pub fn preview_output(output: &str, ok: bool) -> String {
+    if !ok {
+        return output.chars().take(600).collect();
+    }
+    output
+        .lines()
+        .filter(|l| !l.trim().is_empty())
+        .take(6)
+        .map(|l| l.trim_start())
+        .collect::<Vec<_>>()
+        .join(" ⏎ ")
+        .chars()
+        .take(1200)
+        .collect()
 }
 
 /// UI sink the agent reports to while a turn is running.
@@ -1095,6 +1120,8 @@ Working rules:
                 let cost = self.session_cost();
                 self.logger
                     .usage(&self.model, self.tot_usage.0, self.tot_usage.1, cost);
+            } else {
+                ui.on_event(AgentEvent::ContextEstimate(self.estimated_prompt_tokens()));
             }
 
             // Guardrails: refuse to keep spending once a `[limits]` ceiling
@@ -1167,6 +1194,7 @@ Working rules:
                     name: "compact".into(),
                     ok,
                     preview: String::new(),
+                    output: String::new(),
                 });
             }
         }
@@ -1241,6 +1269,7 @@ Working rules:
                     name: tc.tool_name().to_string(),
                     ok: false,
                     preview: "doom-loop blocked".into(),
+                    output: String::new(),
                 });
                 slots.push(Slot::Done(
                     "[doom-loop blocked] you have made this exact call three times \
@@ -1326,7 +1355,7 @@ Working rules:
                 ));
             } else {
                 let out = self
-                    .run_action(&gated.action, tc, image_attachments, cancel)
+                    .run_action(&gated.action, tc, image_attachments, cancel, ui)
                     .await;
                 let out = self.finish(tc.tool_name(), &gated.action, out, ui).await;
                 slots.push(Slot::Done(out));
@@ -1450,7 +1479,7 @@ Working rules:
             .collect();
         if let Some(p) = self.permissions.secret_blocked(&reads) {
             return format!(
-                "Blocked: '{p}' looks like a secrets file (.env*), so this lsp \
+                "Blocked: '{p}' is a protected secrets file, so this lsp \
                  query was not run."
             );
         }
@@ -1505,18 +1534,13 @@ Working rules:
             Err(e) => (false, format!("Error: {e:#}")),
         };
         let text = crate::tools::truncate(&text);
-        let preview: String = text
-            .lines()
-            .filter(|l| !l.trim().is_empty())
-            .take(8)
-            .collect::<Vec<_>>()
-            .join(" ⏎ ");
-        let preview = preview.chars().take(1200).collect::<String>();
+        let preview = preview_output(&text, ok);
         self.logger.tool("lsp", ok);
         ui.on_event(AgentEvent::ToolDone {
             name: "lsp".to_string(),
             ok,
             preview,
+            output: text.clone(),
         });
         text
     }
@@ -1680,19 +1704,13 @@ Working rules:
         let result = self.mcp.call_tool(idx, &tool, arguments, cancel).await;
         match result {
             Ok(out) => {
-                let preview: String = out
-                    .lines()
-                    .filter(|l| !l.trim().is_empty())
-                    .take(6)
-                    .map(|l| l.trim_start())
-                    .collect::<Vec<_>>()
-                    .join(" ⏎ ");
-                let preview = preview.chars().take(1200).collect::<String>();
+                let preview = preview_output(&out, true);
                 self.logger.tool(name, true);
                 ui.on_event(AgentEvent::ToolDone {
                     name: name.to_string(),
                     ok: true,
                     preview,
+                    output: out.clone(),
                 });
                 out
             }
@@ -1702,7 +1720,8 @@ Working rules:
                 ui.on_event(AgentEvent::ToolDone {
                     name: name.to_string(),
                     ok: false,
-                    preview: msg.chars().take(600).collect(),
+                    preview: preview_output(&msg, false),
+                    output: msg.clone(),
                 });
                 format!("MCP tool '{name}' failed: {msg}")
             }
@@ -1781,19 +1800,13 @@ Working rules:
 
         match result {
             Ok(out) => {
-                let preview: String = out
-                    .lines()
-                    .filter(|l| !l.trim().is_empty())
-                    .take(6)
-                    .map(|l| l.trim_start())
-                    .collect::<Vec<_>>()
-                    .join(" ⏎ ");
-                let preview = preview.chars().take(1200).collect::<String>();
+                let preview = preview_output(&out, true);
                 self.logger.tool(name, true);
                 ui.on_event(AgentEvent::ToolDone {
                     name: name.to_string(),
                     ok: true,
                     preview,
+                    output: out.clone(),
                 });
                 out
             }
@@ -1803,7 +1816,8 @@ Working rules:
                 ui.on_event(AgentEvent::ToolDone {
                     name: name.to_string(),
                     ok: false,
-                    preview: msg.chars().take(600).collect(),
+                    preview: preview_output(&msg, false),
+                    output: msg.clone(),
                 });
                 format!("MCP resource call '{name}' failed: {msg}")
             }
@@ -1846,6 +1860,7 @@ Working rules:
                         name: name.to_string(),
                         ok: false,
                         preview: "denied by permission rule".into(),
+                        output: String::new(),
                     });
                     return Err(format!(
                         "Blocked by permission rule: {tool} '{input}' is denied in config."
@@ -1864,8 +1879,9 @@ Working rules:
             .collect();
         if let Some(path_input) = self.permissions.secret_blocked(&reads) {
             return Err(format!(
-                "Blocked: '{path_input}' looks like a secrets file (.env*). \
-                 Allow it explicitly in [permission.read] if you really mean it."
+                "Blocked: '{path_input}' is a protected secrets file (like .env* \
+                 or Laudacode's key store). Allow it explicitly in [permission.read] \
+                 if you really mean it."
             ));
         }
 
@@ -1877,13 +1893,16 @@ Working rules:
         // Approval gate. Permission rules take precedence for ordinary work,
         // but an allow rule never disables the outside-workspace barrier.
         let danger = action.danger(&self.cwd);
+        let full_auto_ok = self.mode == ApprovalMode::FullAuto
+            && !action.asks_in_full_auto(&self.cwd);
         let approved = if forced_ask {
             ui.approve(action, danger)
-        } else if rule_allows && danger != tools::Danger::High {
+        } else if rule_allows && (danger != tools::Danger::High || full_auto_ok) {
             true
         } else {
             match danger {
                 tools::Danger::Safe => true,
+                tools::Danger::High if full_auto_ok => true,
                 tools::Danger::High => ui.approve(action, danger),
                 // BUILD auto-approves file edits, not shell commands. Only
                 // FULL AUTO may run commands and process control silently.
@@ -1897,6 +1916,12 @@ Working rules:
             }
         };
         if !approved {
+            ui.on_event(AgentEvent::ToolDone {
+                name: name.to_string(),
+                ok: false,
+                preview: "declined by user".into(),
+                output: String::new(),
+            });
             return Err(
                 "User DECLINED this action. Ask what to do differently or proceed another way."
                     .to_string(),
@@ -1931,6 +1956,7 @@ Working rules:
         tc: &ToolCall,
         image_attachments: &mut Vec<Message>,
         cancel: Option<&std::sync::atomic::AtomicBool>,
+        ui: &mut dyn UiSink,
     ) -> ToolOutcome {
         match action {
             tools::Action::ViewImage { path } => {
@@ -1949,14 +1975,30 @@ Working rules:
                 }
             }
             tools::Action::RunCommand { command } => {
-                tools::run_shell_cancellable_with_sandbox(
+                // Stream stdout/stderr chunks to the UI while the command runs;
+                // the final ToolDone still carries the complete report.
+                let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel::<String>();
+                let shell = tools::run_shell_cancellable_with_sandbox_streaming(
                     command,
                     &self.cwd,
                     cancel,
                     &self.sandbox,
-                )
-                .await
-                .map(|out| (out, Vec::new()))
+                    tx,
+                );
+                tokio::pin!(shell);
+                let event_name = tc.tool_name().to_string();
+                let res = loop {
+                    tokio::select! {
+                        r = &mut shell => break r,
+                        Some(chunk) = rx.recv() => {
+                            ui.on_event(AgentEvent::ToolOutput {
+                                name: event_name.clone(),
+                                chunk,
+                            });
+                        }
+                    }
+                };
+                res.map(|out| (out, Vec::new()))
             }
             tools::Action::StartProcess { command, pty } => self
                 .processes
@@ -2054,20 +2096,17 @@ Working rules:
                     }
                 }
                 let out = crate::tools::truncate(&out);
-                let preview: String = out
-                    .lines()
-                    .filter(|l| !l.trim().is_empty())
-                    .take(6)
-                    .map(|l| l.trim_start())
-                    .collect::<Vec<_>>()
-                    .join(" ⏎ ");
-                // Kept generous — Ctrl+O in the TUI expands this in full.
-                let preview = preview.chars().take(1200).collect::<String>();
-                self.logger.tool(name, true);
+                let ok = match action {
+                    tools::Action::RunCommand { .. } => out.starts_with("[exit: 0]"),
+                    _ => true,
+                };
+                let preview = preview_output(&out, ok);
+                self.logger.tool(name, ok);
                 ui.on_event(AgentEvent::ToolDone {
                     name: name.to_string(),
-                    ok: true,
+                    ok,
                     preview,
+                    output: out.clone(),
                 });
                 out
             }
@@ -2077,7 +2116,8 @@ Working rules:
                 ui.on_event(AgentEvent::ToolDone {
                     name: name.to_string(),
                     ok: false,
-                    preview: msg.chars().take(600).collect(),
+                    preview: preview_output(&msg, false),
+                    output: msg.clone(),
                 });
                 format!("Command failed: {msg}")
             }
@@ -2649,6 +2689,42 @@ mod tests {
             "FULL AUTO prompted for a moderate command: {:?}",
             ui.events
         );
+
+        // FULL AUTO also auto-approves reads (even outside the workspace) and
+        // git operations. Only dangerous commands and outside writes prompt.
+        ui.events.clear();
+        let read = tools::Action::ReadFile {
+            path: "../outside.txt".into(),
+            offset: None,
+            limit: None,
+        };
+        assert!(agent.gate(&read, "read_file", &mut ui).is_ok());
+        for subcommand in ["checkout", "stash", "pull", "push"] {
+            let git = tools::Action::Git {
+                subcommand: subcommand.into(),
+                rev: None,
+                path: None,
+                limit: None,
+                message: None,
+            };
+            assert!(agent.gate(&git, "git", &mut ui).is_ok());
+        }
+        assert!(
+            !ui.events.iter().any(|e| e.starts_with("ask:")),
+            "FULL AUTO prompted for a read or git command: {:?}",
+            ui.events
+        );
+        let write = tools::Action::WriteFile {
+            path: "../escape.txt".into(),
+            content: "x".into(),
+        };
+        assert!(agent.gate(&write, "write_file", &mut ui).is_ok());
+        let danger = tools::Action::RunCommand {
+            command: "rm -rf /".into(),
+        };
+        assert!(agent.gate(&danger, "run_command", &mut ui).is_ok());
+        let asks: Vec<&String> = ui.events.iter().filter(|e| e.starts_with("ask:")).collect();
+        assert_eq!(asks.len(), 2, "events: {:?}", ui.events);
     }
 
     /// Records what the agent told the UI, and answers every approval with a
@@ -2831,6 +2907,8 @@ mod tests {
         let cfg = crate::config::Config::default();
         let mut agent = test_agent(&cfg);
         agent.cwd = dir.clone();
+        // BUILD is where git operations still require approval.
+        agent.mode = ApprovalMode::AutoEdit;
         // Declines everything that needs a prompt.
         let mut ui = RecordingUi::new(false);
         let mut imgs = Vec::new();

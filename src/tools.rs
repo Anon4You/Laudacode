@@ -1295,6 +1295,29 @@ impl Action {
         }
     }
 
+    /// Whether FULL AUTO still has to confirm this action. Reads, git
+    /// operations and in-workspace edits run without asking; only dangerous
+    /// shell commands and writes outside the workspace keep a prompt.
+    pub fn asks_in_full_auto(&self, cwd: &Path) -> bool {
+        match self {
+            Action::RunCommand { command } | Action::StartProcess { command, .. } => {
+                is_dangerous_command(command)
+            }
+            Action::WriteFile { path, .. } | Action::EditFile { path, .. } => {
+                !contained_in_workspace(cwd, path)
+            }
+            Action::ApplyPatch { patch } => match crate::patch::parse_patch(patch) {
+                Ok(hunks) => !hunks.iter().flat_map(|h| h.paths()).all(|p| {
+                    resolve_in(cwd, p.to_string_lossy().as_ref())
+                        .map(|t| contained_in_workspace_path(cwd, &t))
+                        .unwrap_or(false)
+                }),
+                Err(_) => true,
+            },
+            _ => false,
+        }
+    }
+
     /// Execute the action inside `cwd`, returning output plus unified diffs
     /// of any files this action mutated (empty for read-only actions).
     /// Execute the action, returning output plus unified diffs. `file_filter`
@@ -2081,6 +2104,29 @@ pub async fn run_shell_cancellable_with_sandbox(
     .await
 }
 
+/// Same as [`run_shell_cancellable_with_sandbox`], additionally forwarding
+/// each raw stdout/stderr chunk to `stream` so the TUI can render the command
+/// output live while the child is still running.
+pub async fn run_shell_cancellable_with_sandbox_streaming(
+    command: &str,
+    cwd: &Path,
+    cancel: Option<&std::sync::atomic::AtomicBool>,
+    sandbox: &crate::config::Sandbox,
+    stream: tokio::sync::mpsc::UnboundedSender<String>,
+) -> Result<String> {
+    let child = spawn_shell_with_sandbox(cwd, command, &[], sandbox)?;
+    capture_child_capped_streaming(
+        child,
+        cancel,
+        std::time::Duration::from_secs(180),
+        "interrupted while running command",
+        "command",
+        MAX_TOOL_OUTPUT,
+        Some(stream),
+    )
+    .await
+}
+
 /// `sh -c <command>` in `cwd`, stdin closed and both streams piped, with the
 /// child in its own process group so a kill takes the whole tree.
 fn spawn_shell(cwd: &Path, command: &str, envs: &[(&str, &str)]) -> Result<tokio::process::Child> {
@@ -2102,6 +2148,7 @@ fn spawn_shell_with_sandbox(
         .stdout(std::process::Stdio::piped())
         .stderr(std::process::Stdio::piped());
     prepared.apply_env(&mut cmd);
+    crate::child_env::scrub_secrets(&mut cmd);
     for (k, v) in envs {
         cmd.env(k, v);
     }
@@ -2135,6 +2182,18 @@ async fn capture_child_capped(
     what: &str,
     cap: usize,
 ) -> Result<String> {
+    capture_child_capped_streaming(child, cancel, timeout, cancel_msg, what, cap, None).await
+}
+
+async fn capture_child_capped_streaming(
+    child: tokio::process::Child,
+    cancel: Option<&std::sync::atomic::AtomicBool>,
+    timeout: std::time::Duration,
+    cancel_msg: &str,
+    what: &str,
+    cap: usize,
+    stream: Option<tokio::sync::mpsc::UnboundedSender<String>>,
+) -> Result<String> {
     let mut child = child;
     let mut out_buf = Vec::new();
     let mut err_buf = Vec::new();
@@ -2155,14 +2214,16 @@ async fn capture_child_capped(
     };
     let res = tokio::select! {
         r = tokio::time::timeout(timeout, async {
+            let out_stream = stream.clone();
+            let err_stream = stream;
             let o = async {
                 if let Some(o) = stdout_pipe.as_mut() {
-                    out_buf = read_capped(o, cap).await;
+                    out_buf = read_capped_stream(o, cap, out_stream).await;
                 }
             };
             let e = async {
                 if let Some(p) = stderr_pipe.as_mut() {
-                    err_buf = read_capped(p, cap).await;
+                    err_buf = read_capped_stream(p, cap, err_stream).await;
                 }
             };
             let ((), (), status) = tokio::join!(o, e, child.wait());
@@ -2218,7 +2279,16 @@ async fn capture_child_capped(
 /// Drain a pipe to EOF but retain only enough for the tool transcript.
 /// Reading continues after the cap so a chatty child never blocks on a full
 /// pipe; only the stored bytes are bounded.
-async fn read_capped<R: tokio::io::AsyncRead + Unpin>(mut r: R, limit: usize) -> Vec<u8> {
+#[cfg(test)]
+async fn read_capped<R: tokio::io::AsyncRead + Unpin>(r: R, limit: usize) -> Vec<u8> {
+    read_capped_stream(r, limit, None).await
+}
+
+async fn read_capped_stream<R: tokio::io::AsyncRead + Unpin>(
+    mut r: R,
+    limit: usize,
+    stream: Option<tokio::sync::mpsc::UnboundedSender<String>>,
+) -> Vec<u8> {
     use tokio::io::AsyncReadExt;
     let limit = limit.saturating_add(1);
     let mut out = Vec::with_capacity(limit.min(1 << 16));
@@ -2227,6 +2297,9 @@ async fn read_capped<R: tokio::io::AsyncRead + Unpin>(mut r: R, limit: usize) ->
         match r.read(&mut chunk).await {
             Ok(0) | Err(_) => break,
             Ok(n) => {
+                if let Some(tx) = &stream {
+                    let _ = tx.send(String::from_utf8_lossy(&chunk[..n]).into_owned());
+                }
                 if out.len() < limit {
                     let take = (limit - out.len()).min(n);
                     out.extend_from_slice(&chunk[..take]);
@@ -2267,13 +2340,12 @@ fn split_remote_spec(rev: Option<&str>) -> Result<Vec<&str>> {
 }
 
 async fn git_stdout_trim(cwd: &Path, args: &[&str]) -> Option<String> {
-    let out = tokio::process::Command::new("git")
-        .args(args)
+    let mut cmd = tokio::process::Command::new("git");
+    cmd.args(args)
         .current_dir(cwd)
-        .stdin(std::process::Stdio::null())
-        .output()
-        .await
-        .ok()?;
+        .stdin(std::process::Stdio::null());
+    crate::child_env::scrub_secrets(&mut cmd);
+    let out = cmd.output().await.ok()?;
     if !out.status.success() {
         return None;
     }
@@ -2282,16 +2354,14 @@ async fn git_stdout_trim(cwd: &Path, args: &[&str]) -> Option<String> {
 }
 
 async fn git_succeeds(cwd: &Path, args: &[&str]) -> bool {
-    tokio::process::Command::new("git")
-        .args(args)
+    let mut cmd = tokio::process::Command::new("git");
+    cmd.args(args)
         .current_dir(cwd)
         .stdin(std::process::Stdio::null())
         .stdout(std::process::Stdio::null())
-        .stderr(std::process::Stdio::null())
-        .status()
-        .await
-        .map(|s| s.success())
-        .unwrap_or(false)
+        .stderr(std::process::Stdio::null());
+    crate::child_env::scrub_secrets(&mut cmd);
+    cmd.status().await.map(|s| s.success()).unwrap_or(false)
 }
 
 fn gh_pr_argv(
@@ -2390,6 +2460,18 @@ async fn run_gh_pr(
             .stdin(std::process::Stdio::null())
             .stdout(std::process::Stdio::piped())
             .stderr(std::process::Stdio::piped());
+        crate::child_env::scrub_secrets_except(
+            &mut cmd,
+            &[
+                "GH_TOKEN",
+                "GITHUB_TOKEN",
+                "GH_ENTERPRISE_TOKEN",
+                "GITHUB_ENTERPRISE_TOKEN",
+                "GLAB_TOKEN",
+                "GITLAB_TOKEN",
+                "CI_JOB_TOKEN",
+            ],
+        );
         #[cfg(unix)]
         cmd.process_group(0);
         match cmd.spawn() {
@@ -2466,6 +2548,7 @@ async fn run_git(
         };
     let mut cmd = tokio::process::Command::new("git");
     cmd.arg(subcommand).current_dir(cwd);
+    crate::child_env::scrub_secrets(&mut cmd);
     match subcommand {
         // Porcelain + branch header: stable, cheap, ideal for the model.
         "status" => {
@@ -3866,6 +3949,62 @@ mod tests {
         assert!(is_local_ip("100.64.0.1".parse().unwrap()));
         assert!(is_local_ip("fd00::1".parse().unwrap()));
         assert!(!is_local_ip("1.1.1.1".parse().unwrap()));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn streaming_shell_forwards_live_chunks() {
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        let (result, streamed) = rt.block_on(async {
+            let dir = std::env::temp_dir();
+            let sandbox = crate::config::Sandbox::default();
+            let shell = run_shell_cancellable_with_sandbox_streaming(
+                // A short pause keeps the shell future pending after the
+                // chunk is queued, so the select loop can observe it live.
+                "printf 'hello\\nworld\\n'; sleep 0.1",
+                &dir,
+                None,
+                &sandbox,
+                tx,
+            );
+            tokio::pin!(shell);
+            let mut streamed = String::new();
+            let result = loop {
+                tokio::select! {
+                    r = &mut shell => break r,
+                    Some(chunk) = rx.recv() => streamed.push_str(&chunk),
+                }
+            };
+            (result, streamed)
+        });
+        let out = result.expect("command");
+        assert!(out.contains("hello"), "{out}");
+        assert!(out.contains("world"), "{out}");
+        assert!(streamed.contains("hello"), "streamed: {streamed:?}");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn shell_commands_do_not_inherit_api_key_env() {
+        let name = "LAUDACODE_TEST_ONLY_API_KEY";
+        std::env::set_var(name, "top-secret-value");
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let out = rt
+            .block_on(run_shell(
+                "printf '%s' \"${LAUDACODE_TEST_ONLY_API_KEY:-unset}\"",
+                &std::env::temp_dir(),
+            ))
+            .unwrap();
+        std::env::remove_var(name);
+        assert!(!out.contains("top-secret-value"), "{out}");
+        assert!(out.contains("unset"), "{out}");
     }
 
     #[cfg(unix)]

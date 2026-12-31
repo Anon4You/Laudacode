@@ -166,7 +166,6 @@ approval_mode   = "auto-edit"
 
 [providers.openrouter]
 base_url = "https://openrouter.ai/api/v1"
-api_key  = "sk-or-v1-..."
 model    = "openai/gpt-4o-mini"
 
 [permission.bash]
@@ -177,9 +176,10 @@ model    = "openai/gpt-4o-mini"
 max_cost_usd = 5.0
 ```
 
-See [`config.example.toml`](config.example.toml) for every section and
-[Configuration](docs/configuration.md) for profiles, hooks, logging, and network
-options.
+API keys are stored encrypted in a separate vault under the config directory,
+never in `config.toml`. See [`config.example.toml`](config.example.toml) for
+every section and [Configuration](docs/configuration.md) for profiles, hooks,
+logging, and network options.
 
 ## Security model
 

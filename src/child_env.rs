@@ -81,6 +81,52 @@ pub fn scrub(cmd: &mut Command) {
     }
 }
 
+/// Credential-shaped variables a shell/process child must not inherit even
+/// though it keeps the rest of the user's environment.
+fn sensitive(name: &str) -> bool {
+    let upper = name.to_ascii_uppercase();
+    upper.ends_with("_API_KEY")
+        || upper.ends_with("_APIKEY")
+        || upper.ends_with("_SECRET")
+        || upper.ends_with("_ACCESS_KEY")
+        || upper.ends_with("_TOKEN")
+        || upper.ends_with("_PASSWORD")
+        || upper.ends_with("PASSWORD")
+        || upper == "OPENAI_KEY"
+}
+
+fn for_each_sensitive(mut f: impl FnMut(&std::ffi::OsStr)) {
+    for (key, _) in std::env::vars_os() {
+        if sensitive(&key.to_string_lossy()) {
+            f(&key);
+        }
+    }
+}
+
+/// Drop credential-shaped variables while leaving the other inherited env
+/// intact (used for agent-run commands and processes).
+pub fn scrub_secrets(cmd: &mut Command) {
+    scrub_secrets_except(cmd, &[]);
+}
+
+/// Like [`scrub_secrets`], but keeps explicitly named credentials (for tools
+/// such as `gh`/`glab` that authenticate through their own token variables).
+pub fn scrub_secrets_except(cmd: &mut Command, keep: &[&str]) {
+    for_each_sensitive(|key| {
+        let name = key.to_string_lossy();
+        if !keep.iter().any(|k| name.eq_ignore_ascii_case(k)) {
+            cmd.env_remove(key);
+        }
+    });
+}
+
+/// Same as [`scrub_secrets`] for synchronous `std::process::Command` children.
+pub fn scrub_secrets_sync(cmd: &mut std::process::Command) {
+    for_each_sensitive(|key| {
+        cmd.env_remove(key);
+    });
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -96,5 +142,21 @@ mod tests {
         assert!(!allowed("AWS_SECRET_ACCESS_KEY"));
         assert!(!allowed("SSH_AUTH_SOCK"));
         assert!(!allowed("RUSTC_WRAPPER"));
+    }
+
+    #[test]
+    fn sensitive_env_catches_provider_keys_without_touching_dev_vars() {
+        assert!(sensitive("OPENAI_API_KEY"));
+        assert!(sensitive("ANTHROPIC_API_KEY"));
+        assert!(sensitive("GROQ_API_KEY"));
+        assert!(sensitive("GITHUB_TOKEN"));
+        assert!(sensitive("AWS_SECRET_ACCESS_KEY"));
+        assert!(sensitive("DB_PASSWORD"));
+        assert!(sensitive("PGPASSWORD"));
+        assert!(!sensitive("PATH"));
+        assert!(!sensitive("CARGO_HOME"));
+        assert!(!sensitive("XDG_CONFIG_HOME"));
+        assert!(!sensitive("OPENAI_MODEL"));
+        assert!(!sensitive("SSH_AUTH_SOCK"));
     }
 }

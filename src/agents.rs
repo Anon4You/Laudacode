@@ -426,6 +426,7 @@ impl UiSink for JobUi {
             AgentEvent::ToolStart { name, summary } => {
                 format!("\n{}· {name}: {summary}\n", self.prefix)
             }
+            AgentEvent::ToolOutput { .. } => return,
             AgentEvent::ToolDone {
                 name, ok, preview, ..
             } => {
@@ -438,7 +439,7 @@ impl UiSink for JobUi {
                 format!("{}· {name} edited {}\n", self.prefix, names.join(", "))
             }
             AgentEvent::Notice(msg) => format!("\n{}! {msg}\n", self.prefix),
-            AgentEvent::Usage(_) | AgentEvent::Todo(_) => return,
+            AgentEvent::Usage(_) | AgentEvent::ContextEstimate(_) | AgentEvent::Todo(_) => return,
         };
         self.write(&line);
     }
@@ -843,20 +844,22 @@ fn check_action(
         .collect();
     if let Some(p) = permissions.secret_blocked(&reads) {
         return Err(format!(
-            "Blocked: '{p}' looks like a secrets file (.env*). \
-             Allow it explicitly in [permission.read] if you really mean it."
+            "Blocked: '{p}' is a protected secrets file (like .env* or \
+             Laudacode's key store). Allow it explicitly in [permission.read] \
+             if you really mean it."
         ));
     }
 
     let danger = action.danger(cwd);
+    let full_auto_ok = mode == ApprovalMode::FullAuto && !action.asks_in_full_auto(cwd);
     Ok(if forced_ask {
         ui.approve(action, danger)
-    } else if rule_allows {
-        // An allow rule never disables the outside-workspace barrier.
-        danger != Danger::High || ui.approve(action, danger)
+    } else if rule_allows && (danger != Danger::High || full_auto_ok) {
+        true
     } else {
         match danger {
             Danger::Safe => true,
+            Danger::High if full_auto_ok => true,
             // Edits follow BUILD; shell commands and process control need FULL AUTO.
             Danger::Moderate => {
                 !spec.read_only
@@ -1020,6 +1023,7 @@ async fn run_loop(
                     && !result.contains("DECLINED")
                     && !result.starts_with("blocked"),
                 preview: result.chars().take(160).collect(),
+                output: result.chars().take(8000).collect(),
             });
             messages.push(Message::tool_result(&tc.id, result));
         }
@@ -1183,6 +1187,38 @@ mod tests {
             ),
             Ok(true),
             "FULL AUTO should allow a moderate command"
+        );
+        let outside_read = crate::tools::Action::ReadFile {
+            path: "../outside.txt".into(),
+            offset: None,
+            limit: None,
+        };
+        assert_eq!(
+            check_action(
+                &outside_read,
+                &coder,
+                ApprovalMode::FullAuto,
+                &crate::permissions::Permissions::default(),
+                &dir,
+                &mut ui,
+            ),
+            Ok(true),
+            "FULL AUTO should auto-approve reads"
+        );
+        let dangerous = crate::tools::Action::RunCommand {
+            command: "rm -rf /".into(),
+        };
+        assert_eq!(
+            check_action(
+                &dangerous,
+                &coder,
+                ApprovalMode::FullAuto,
+                &crate::permissions::Permissions::default(),
+                &dir,
+                &mut ui,
+            ),
+            Ok(false),
+            "FULL AUTO must still ask before a dangerous command"
         );
 
         let plan_write = crate::tools::Action::WriteFile {

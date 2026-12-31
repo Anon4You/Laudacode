@@ -62,17 +62,37 @@ Termux:API; desktop clipboard tools are used as a fallback.
 ## Keyboard and touch
 
 - Type `/` for command autocomplete; use `↑`/`↓` and `Tab`/`Enter` to complete.
-- `Ctrl+O` expands recent tool output.
+  Type `?` on an empty composer for a shortcuts dialog.
+- `Ctrl+O` expands full tool output and thinking in place; press again to
+  collapse. Thought blocks stream live while the model thinks and then collapse
+  to `+ Thought · 1.1s`; tap (or click) the block to toggle its body.
+- Shell commands appear as live cells with streamed output while they run; tap
+  a finished command or tool result to expand its full output in place.
 - Edits render colored diffs in the transcript. `/diff` opens a scrollable
   viewer, unified by default: `s` shows old/new side by side, `u` returns to
-  unified, and `↑`/`↓`/`PgUp`/`PgDn`/`Home`/`End`, the wheel, right-button
-  drag (or touch swipe on Android) scroll. `Esc` closes the viewer.
-- `Esc` interrupts the agent.
+  unified, and `↑`/`↓`/`PgUp`/`PgDn`/`Home`/`End` or the wheel/touch swipe
+  scroll. `Esc` closes the viewer.
+- `Esc` interrupts the agent. When idle, `Esc` first clears a selection, then
+  releases scroll-back, then clears the draft (saved to history so `↑`
+  restores it).
 - `Ctrl+B` toggles the banner.
-- Scroll with two fingers or the mouse wheel; on desktop hold the right button
-  and drag to scroll. Plain pointer movement does not scroll. On Android, touch
-  swipe and left-button drag scroll.
-- Tap picker rows to select them, and tap inside the composer to place the
+- Scroll with two fingers, the mouse wheel, `PageUp`/`PageDown`, or `Home`/
+  `End` on an empty composer. A single stray touch event is ignored, so a
+  brush against the screen never moves the transcript. Output arriving below a
+  scrolled-back view keeps the view still; tap the `↓ new output` / `↓ bottom`
+  pill to jump back to the tail.
+- Drag with the mouse (or a pointer) to select transcript text: `Ctrl+C` copies
+  the selection, `Esc` clears it. Dragging never scrolls, and plain pointer
+  movement does nothing.
+- Composer editing: `←`/`→` move the caret, `Ctrl+←`/`Ctrl+→` move by word,
+  `Home`/`End` jump to the line ends, `Delete` deletes forward, and
+  `Ctrl+A`/`E`/`W`/`U`/`K` move to start/end, delete a word, or delete to
+  start/end. On a multi-line draft `↑`/`↓` move between lines before falling
+  back to history. The caret stays visible when the draft is taller than the
+  box.
+- Pickers and approval prompts open as bottom sheets sized to their content;
+  tap picker rows or approval options directly. Tap the mode pill in the
+  composer border to cycle modes, and tap inside the composer to place the
   caret.
 
 ## Sessions and checkpoints

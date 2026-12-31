@@ -19,7 +19,7 @@ use ratatui::{
 };
 use std::path::PathBuf;
 use std::time::{Duration, Instant};
-use unicode_width::UnicodeWidthStr;
+use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
 
 /// Collaboration mode, cycled with Shift+Tab.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -604,12 +604,98 @@ pub const HEADER_HEIGHT: u16 = BANNER_ROWS;
 /// Height of the slim one-line wordmark header used on short/narrow windows.
 const HEADER_COMPACT: u16 = 1;
 
+/// Ring the terminal bell (best effort; a terminal without sound ignores it).
+fn ring_bell() {
+    use std::io::Write;
+    let mut out = std::io::stdout();
+    let _ = out.write_all(b"\x07");
+    let _ = out.flush();
+}
+
+/// Plain text safe to render in a terminal cell: strips ANSI escape
+/// sequences and other control characters (a file or command output must not
+/// be able to recolor or move the cursor), and expands tabs to spaces.
+pub fn clean_text(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    let mut chars = s.chars().peekable();
+    while let Some(c) = chars.next() {
+        if c == '\x1b' {
+            match chars.peek() {
+                Some('[') => {
+                    chars.next();
+                    for n in chars.by_ref() {
+                        if ('@'..='~').contains(&n) {
+                            break;
+                        }
+                    }
+                }
+                Some(']') => {
+                    chars.next();
+                    for n in chars.by_ref() {
+                        if n == '\x07' {
+                            break;
+                        }
+                        if n == '\x1b' {
+                            if chars.peek() == Some(&'\\') {
+                                chars.next();
+                            }
+                            break;
+                        }
+                    }
+                }
+                Some(_) => {
+                    chars.next();
+                }
+                None => {}
+            }
+            continue;
+        }
+        if c == '\n' {
+            out.push('\n');
+        } else if c == '\t' {
+            let col = out.rsplit('\n').next().map_or(0, UnicodeWidthStr::width);
+            out.extend(std::iter::repeat(' ').take(4 - (col % 4)));
+        } else if !c.is_control() {
+            out.push(c);
+        }
+    }
+    out
+}
+
+/// A model reasoning block with the timing needed for the `Thought · 1.1s`
+/// header and a per-block expand/collapse state.
+#[derive(Debug, Clone)]
+pub struct Thought {
+    pub text: String,
+    pub started: Instant,
+    pub done: Option<Duration>,
+    pub expanded: bool,
+    /// Set once the user taps the block; stops the auto-collapse on finish.
+    pub touched: bool,
+}
+
+impl Thought {
+    fn new(text: String) -> Self {
+        Self {
+            text,
+            started: Instant::now(),
+            done: None,
+            expanded: true,
+            touched: false,
+        }
+    }
+
+    fn duration(&self) -> Duration {
+        self.done.unwrap_or_else(|| self.started.elapsed())
+    }
+}
+
 /// One entry in the transcript (the scrolling history above the composer).
 #[derive(Debug, Clone)]
 pub enum Entry {
     User(String),
     Assistant(String),
-    Reasoning(String),
+    Reasoning(Thought),
     ToolCall {
         name: String,
         summary: String,
@@ -618,6 +704,19 @@ pub enum Entry {
         name: String,
         ok: bool,
         preview: String,
+        /// Full (capped) tool output for the Ctrl+O view.
+        output: String,
+        /// Per-entry expansion toggled by tapping the row.
+        expanded: bool,
+    },
+    /// A shell command rendered as a live cell: header + streamed output.
+    Command {
+        summary: String,
+        /// Raw streaming stdout/stderr while running, then the final report.
+        output: String,
+        /// `None` while running; `Some(ok)` once finished.
+        status: Option<bool>,
+        expanded: bool,
     },
     /// A tool mutated files — rendered as colored unified diffs.
     ToolDiff {
@@ -626,6 +725,8 @@ pub enum Entry {
     },
     Info(String),
     Error(String),
+    /// Live checklist from the agent's `update_plan` tool.
+    Plan(Vec<crate::tools::TodoItem>),
 }
 
 /// What the app should do next after an event is processed.
@@ -663,8 +764,6 @@ enum Tap {
     Banner,
     /// The "↑ N lines · esc release" indicator (scrolls back to the bottom).
     ScrollHint,
-    /// Inside the Ctrl+O overlay — dismisses it.
-    OverlayClose,
     /// Inside the scrollable diff window — dismisses it.
     DiffClose,
     /// An approval-modal button, tagged with its key (`y`/`a`/`n`/esc).
@@ -685,6 +784,9 @@ enum Tap {
     SlashPopup,
     /// The floating @-mention file suggestion popup.
     AtPopup,
+    /// Toggle a transcript entry that has an expandable body (thought,
+    /// command, tool result).
+    ToggleEntry(usize),
 }
 
 /// A modal picker over a list of strings (models, providers, ...).
@@ -989,7 +1091,23 @@ pub struct Tui {
     /// Last reported token usage + assumed window for the context meter.
     pub ctx_used: u64,
     pub ctx_total: u64,
+    /// `ctx_used` is a local estimate, not provider-reported.
+    pub ctx_estimated: bool,
+    /// Transcript rows scrolled up from the newest line; 0 follows it.
     scroll: usize,
+    /// Largest useful `scroll`, first visible row and row count of the last
+    /// frame. They keep a scrolled-back view still while output arrives.
+    max_scroll: usize,
+    view_top: usize,
+    view_total: usize,
+    /// Output arrived below a scrolled-back view.
+    unseen: bool,
+    /// The latest wheel event: direction, time, and whether it scrolled.
+    wheel: Option<(bool, Instant, bool)>,
+    /// Where the left button went down, until it is released.
+    press: Option<Position>,
+    /// Dragged text selection: anchor and head as (transcript row, column).
+    selection: Option<((usize, usize), (usize, usize))>,
     picker: Option<Picker>,
     /// Modal text-input dialog (API keys, model ids) for /provider flows.
     pub input_modal: Option<InputModal>,
@@ -1023,13 +1141,10 @@ pub struct Tui {
     pub pending_delete: Option<String>,
     /// Highlighted row in the @-file popup.
     at_sel: usize,
-    /// Ctrl+O output-expansion overlay (last tool results in full).
-    overlay: bool,
-    overlay_scroll: usize,
+    /// Ctrl+O: show full tool output and reasoning in place.
+    pub expanded: bool,
     /// Scrollable diff viewer, opened by `/diff`.
     diff_window: Option<DiffWindow>,
-    /// A drag scrolled the diff window; suppress tap-to-close on release.
-    diff_dragged: bool,
     /// Double-press Ctrl+C to quit (first press warns instead of exiting).
     last_ctrl_c: Option<Instant>,
     /// Brand banner pinned above the transcript (Ctrl+B toggles).
@@ -1044,6 +1159,9 @@ pub struct Tui {
     /// Render cache: wrapped lines for already-processed entries. Only the
     /// growing tail (the streaming entry) is re-wrapped each frame.
     cache_width: u16,
+    /// Theme and detail state the cached lines were wrapped with.
+    cache_theme: &'static str,
+    cache_expanded: bool,
     /// Width of the last draw — decides which logos fit the banner band.
     last_width: u16,
     cached_lines: Vec<Line<'static>>,
@@ -1086,12 +1204,6 @@ pub struct Tui {
     last_at_popup: Option<Rect>,
     /// Tappable regions registered by the most recent frame.
     tap_targets: Vec<(Rect, Tap)>,
-    /// Row of the previous mouse event — drives finger-drag scrolling.
-    last_mouse_row: Option<u16>,
-    /// A finger drag happened while a picker was open; suppress the tap.
-    picker_dragged: bool,
-    /// A finger drag happened while the info dialog was open; suppress the tap.
-    info_dragged: bool,
 }
 
 /// Identity + counters rendered in the wide-terminal side dashboard.
@@ -1244,6 +1356,8 @@ fn filter_slash_commands(query: &str) -> Vec<usize> {
         .collect()
 }
 
+/// Longest pause between two wheel events of one swipe.
+const WHEEL_GAP: Duration = Duration::from_secs(1);
 /// How long an armed Esc interrupt stays armed (double-Esc to interrupt).
 const ESC_ARM_WINDOW: std::time::Duration = std::time::Duration::from_millis(1500);
 const SPINNER: [&str; 8] = ["⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧"];
@@ -1609,6 +1723,19 @@ fn split_rows(files: &[crate::diff::FileDiff], width: u16) -> Vec<Line<'static>>
 
 /// Split a tool preview into rows. The agent joins lines with `" ⏎ "` so a
 /// wrapped preview stays one logical line; old sessions and tests use `\n`.
+/// Remove the shell-report framing (`[exit: N]`, `--- stdout ---`) that the
+/// UI shows via colour/status instead.
+fn strip_tool_markers(text: &str) -> String {
+    text.lines()
+        .filter(|l| {
+            let t = l.trim();
+            !(t.starts_with("[exit: ") && t.ends_with(']'))
+                && !matches!(t, "--- stdout ---" | "--- stderr ---")
+        })
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
 fn preview_rows(preview: &str) -> Vec<&str> {
     if preview.contains(" ⏎ ") {
         preview.split(" ⏎ ").collect()
@@ -1654,7 +1781,15 @@ impl Tui {
             busy_since: None,
             ctx_used: 0,
             ctx_total: 128_000,
+            ctx_estimated: false,
             scroll: 0,
+            max_scroll: usize::MAX,
+            view_top: 0,
+            view_total: 0,
+            unseen: false,
+            wheel: None,
+            press: None,
+            selection: None,
             picker: None,
             input_modal: None,
             pending_approval: None,
@@ -1674,10 +1809,8 @@ impl Tui {
             session_started: Instant::now(),
             esc_armed_at: None,
             at_sel: 0,
-            overlay: false,
-            overlay_scroll: 0,
+            expanded: false,
             diff_window: None,
-            diff_dragged: false,
             last_ctrl_c: None,
             show_banner: true,
             sidebar: SidebarMode::Auto,
@@ -1685,6 +1818,8 @@ impl Tui {
             logo: pick_logo(80),
             cache_width: 0,
             last_width: 80,
+            cache_theme: "",
+            cache_expanded: false,
             cached_lines: Vec::new(),
             processed_entries: 0,
             entry_state: Vec::new(),
@@ -1702,9 +1837,6 @@ impl Tui {
             last_slash_popup: None,
             last_at_popup: None,
             tap_targets: Vec::new(),
-            last_mouse_row: None,
-            picker_dragged: false,
-            info_dragged: false,
         }
     }
 
@@ -1780,7 +1912,7 @@ impl Tui {
 
     /// Scroll the transcript up by `n` rows (wheel / PgUp).
     pub fn page_up(&mut self, n: usize) {
-        self.scroll += n;
+        self.scroll = self.scroll.saturating_add(n).min(self.max_scroll);
     }
 
     /// Scroll the transcript down by `n` rows (wheel / PgDn), clamped at 0.
@@ -1788,9 +1920,146 @@ impl Tui {
         self.scroll = self.scroll.saturating_sub(n);
     }
 
+    /// One screenful, less a row of overlap to keep the reader's place.
+    fn page(&self) -> usize {
+        self.last_transcript
+            .map_or(20, |r| usize::from(r.height).saturating_sub(1).max(1))
+    }
+
+    /// Rows one wheel event scrolls. On touch screens a finger sends one
+    /// event per text row it crosses (and a real wheel three per notch), so a
+    /// lone event is a brush against the screen: hold it until a second one
+    /// in the same direction shows the user means it.
+    fn wheel_rows(&mut self, up: bool, touch: bool, now: Instant) -> usize {
+        if !touch {
+            return 3;
+        }
+        let last = self
+            .wheel
+            .filter(|(dir, at, _)| *dir == up && now.duration_since(*at) < WHEEL_GAP);
+        self.wheel = Some((up, now, last.is_some()));
+        match last {
+            None => 0,
+            Some((_, _, false)) => 2,
+            Some((_, _, true)) => 1,
+        }
+    }
+
+    /// Append to the transcript. Never moves a scrolled-back view: only the
+    /// user (or sending a prompt) does.
     pub fn push(&mut self, e: Entry) {
+        self.finish_reasoning();
         self.entries.push(e);
-        self.scroll = 0;
+    }
+
+    /// Closes the trailing thought block: freezes its duration and, unless the
+    /// user pinned it open, collapses it to the one-line summary.
+    fn finish_reasoning(&mut self) {
+        let Some(idx) = self.entries.len().checked_sub(1) else {
+            return;
+        };
+        let closed = if let Entry::Reasoning(th) = &mut self.entries[idx] {
+            if th.done.is_some() {
+                false
+            } else {
+                th.done = Some(th.started.elapsed());
+                if !th.touched {
+                    th.expanded = false;
+                }
+                true
+            }
+        } else {
+            false
+        };
+        if closed {
+            self.invalidate_from(idx);
+        }
+    }
+
+    /// Append a live shell-command cell (before its output arrives).
+    pub fn push_command(&mut self, summary: &str) {
+        self.finish_reasoning();
+        self.entries.push(Entry::Command {
+            summary: summary.to_string(),
+            output: String::new(),
+            status: None,
+            expanded: false,
+        });
+    }
+
+    /// Append streamed shell output to the running command cell.
+    pub fn push_command_output(&mut self, chunk: &str) {
+        let Some(idx) = self
+            .entries
+            .iter()
+            .rposition(|e| matches!(e, Entry::Command { status: None, .. }))
+        else {
+            return;
+        };
+        if let Entry::Command { output, .. } = &mut self.entries[idx] {
+            output.push_str(chunk);
+            // Keep the newest tail bounded so a chatty long-running command
+            // cannot grow the transcript without limit.
+            const CAP: usize = 16 * 1024;
+            if output.len() > CAP {
+                let mut cut = output.len() - CAP;
+                while !output.is_char_boundary(cut) {
+                    cut += 1;
+                }
+                output.drain(..cut);
+            }
+        }
+        self.invalidate_from(idx);
+    }
+
+    /// Mark the running command cell finished and store its final output.
+    /// Returns false when no live command cell is open.
+    pub fn finish_command(&mut self, ok: bool, preview: &str, output: &str) -> bool {
+        let Some(idx) = self
+            .entries
+            .iter()
+            .rposition(|e| matches!(e, Entry::Command { status: None, .. }))
+        else {
+            return false;
+        };
+        if let Entry::Command {
+            output: body,
+            status,
+            ..
+        } = &mut self.entries[idx]
+        {
+            *status = Some(ok);
+            *body = if output.is_empty() {
+                preview.to_string()
+            } else {
+                output.to_string()
+            };
+        }
+        self.invalidate_from(idx);
+        true
+    }
+
+    /// Flip one entry's per-entry expansion (tap target on transcript rows).
+    fn toggle_entry(&mut self, idx: usize) {
+        let changed = match self.entries.get_mut(idx) {
+            Some(Entry::Reasoning(th)) => {
+                th.expanded = !th.expanded;
+                th.touched = true;
+                true
+            }
+            Some(Entry::Command { expanded, .. }) => {
+                *expanded = !*expanded;
+                true
+            }
+            Some(Entry::ToolResult { expanded, .. }) => {
+                *expanded = !*expanded;
+                true
+            }
+            _ => false,
+        };
+        if changed {
+            self.invalidate_from(idx);
+        }
     }
 
     /// What the Esc key does while the agent is busy: the first press ARMS
@@ -1800,6 +2069,9 @@ impl Tui {
     /// @-token first, then release scroll-back, then clear the input.
     fn esc_pressed(&mut self) -> Action {
         self.history_pos = None;
+        if self.selection.take().is_some() {
+            return Action::None;
+        }
         if self.busy {
             let armed = self
                 .esc_armed_at
@@ -1822,9 +2094,13 @@ impl Tui {
             }
         } else if self.scroll > 0 {
             self.scroll = 0;
-        } else {
+            self.unseen = false;
+        } else if !self.input.is_empty() {
+            let draft = self.expand_pastes(&self.input);
+            self.record_history(&draft);
             self.input.clear();
             self.cursor_home();
+            self.pastes.clear();
         }
         Action::Interrupt
     }
@@ -1832,10 +2108,15 @@ impl Tui {
     /// Set/clear the footer activity indicator. Ending a busy period also
     /// disarms a stale interrupt arm.
     pub fn set_busy(&mut self, busy: bool, label: impl Into<String>) {
-        self.busy = busy;
         if !busy {
+            // A turn that took a while deserves a nudge when it ends.
+            if self.busy_since.is_some_and(|t| t.elapsed() >= Duration::from_secs(30)) {
+                ring_bell();
+            }
             self.esc_armed_at = None;
+            self.finish_reasoning();
         }
+        self.busy = busy;
         if busy {
             self.busy_label = label.into();
             if self.busy_since.is_none() {
@@ -1853,9 +2134,16 @@ impl Tui {
     /// Feed the context-left meter (footer). `total` is the assumed window.
     pub fn set_usage(&mut self, used: u64, total: u64) {
         self.ctx_used = used;
+        self.ctx_estimated = false;
         if total > 0 {
             self.ctx_total = total;
         }
+    }
+
+    /// Feed the meter a local estimate; the footer marks it with `~`.
+    pub fn set_usage_estimate(&mut self, used: u64) {
+        self.ctx_used = used;
+        self.ctx_estimated = true;
     }
 
     /// Refresh the @-mention file list (relative paths, sorted, capped).
@@ -1877,7 +2165,7 @@ impl Tui {
             }
             return;
         }
-        if self.pending_approval.is_some() || self.pending_trust.is_some() || self.picker.is_some() || self.overlay
+        if self.pending_approval.is_some() || self.pending_trust.is_some() || self.picker.is_some()
             || self.diff_window.is_some()
         {
             return; // modals take over all input
@@ -1926,6 +2214,8 @@ impl Tui {
         self.cursor_home();
         self.pastes.clear();
         self.attached_images.clear();
+        self.scroll = 0;
+        self.unseen = false;
         if expanded.is_empty() {
             return None;
         }
@@ -2158,6 +2448,14 @@ impl Tui {
         self.cursor = self.input.chars().count();
     }
 
+    /// Replace the draft and put the caret at the end of it.
+    pub fn set_input(&mut self, text: impl Into<String>) {
+        self.input = text.into();
+        self.cursor_end();
+        self.slash_sel = 0;
+        self.at_sel = 0;
+    }
+
     fn cursor_home(&mut self) {
         self.cursor = 0;
     }
@@ -2192,6 +2490,76 @@ impl Tui {
         self.input.push_str(s);
         self.input.push_str(&tail);
         self.cursor += s.chars().count();
+    }
+
+    /// Move the caret one word left/right (Ctrl+Left / Ctrl+Right).
+    fn cursor_word_left(&mut self) {
+        let chars: Vec<char> = self.input.chars().collect();
+        let mut i = self.cursor.min(chars.len());
+        while i > 0 && chars[i - 1].is_whitespace() {
+            i -= 1;
+        }
+        while i > 0 && !chars[i - 1].is_whitespace() {
+            i -= 1;
+        }
+        self.cursor = i;
+    }
+
+    fn cursor_word_right(&mut self) {
+        let chars: Vec<char> = self.input.chars().collect();
+        let mut i = self.cursor.min(chars.len());
+        while i < chars.len() && !chars[i].is_whitespace() {
+            i += 1;
+        }
+        while i < chars.len() && chars[i].is_whitespace() {
+            i += 1;
+        }
+        self.cursor = i;
+    }
+
+    /// Move the caret one visual line up/down inside a multi-line draft.
+    /// Returns false on the first/last line so history recall can take over.
+    fn cursor_line(&mut self, up: bool) -> bool {
+        let chars: Vec<char> = self.input.chars().collect();
+        let cur = self.cursor.min(chars.len());
+        let line_start = chars[..cur]
+            .iter()
+            .rposition(|&c| c == '\n')
+            .map_or(0, |i| i + 1);
+        let col = cur - line_start;
+        if up {
+            if line_start == 0 {
+                return false;
+            }
+            let prev_end = line_start - 1;
+            let prev_start = chars[..prev_end]
+                .iter()
+                .rposition(|&c| c == '\n')
+                .map_or(0, |i| i + 1);
+            self.cursor = prev_start + col.min(prev_end - prev_start);
+        } else {
+            let Some(nl) = chars[cur..].iter().position(|&c| c == '\n').map(|i| cur + i) else {
+                return false;
+            };
+            let next_start = nl + 1;
+            let next_end = chars[next_start..]
+                .iter()
+                .position(|&c| c == '\n')
+                .map_or(chars.len(), |i| next_start + i);
+            self.cursor = next_start + col.min(next_end - next_start);
+        }
+        true
+    }
+
+    /// Delete the character at the caret (Delete key).
+    fn delete_at(&mut self) -> bool {
+        if self.cursor >= self.input.chars().count() {
+            return false;
+        }
+        let byte_at = Self::char_byte_offset(&self.input, self.cursor);
+        let next = Self::char_byte_offset(&self.input, self.cursor + 1);
+        self.input.replace_range(byte_at..next, "");
+        true
     }
 
     /// Delete the char immediately before the caret — or a whole paste chip
@@ -2239,16 +2607,21 @@ impl Tui {
             t.push_str(delta);
             return;
         }
+        self.finish_reasoning();
         self.entries.push(Entry::Assistant(delta.to_string()));
     }
 
-    /// Append streamed reasoning text, merging into the last Reasoning entry.
+    /// Append streamed reasoning text, merging into the live Reasoning block.
     pub fn push_reasoning_text(&mut self, delta: &str) {
-        if let Some(Entry::Reasoning(t)) = self.entries.last_mut() {
-            t.push_str(delta);
-            return;
+        if let Some(Entry::Reasoning(th)) = self.entries.last_mut() {
+            if th.done.is_none() {
+                th.text.push_str(delta);
+                return;
+            }
         }
-        self.entries.push(Entry::Reasoning(delta.to_string()));
+        self.finish_reasoning();
+        self.entries
+            .push(Entry::Reasoning(Thought::new(delta.to_string())));
     }
 
     pub fn set_status(&mut self, msg: impl Into<String>) {
@@ -2314,7 +2687,6 @@ impl Tui {
         if self.pending_approval.is_some() {
             return;
         }
-        self.overlay = false;
         self.info_window = None;
         self.diff_window = Some(DiffWindow {
             title,
@@ -2330,7 +2702,6 @@ impl Tui {
 
     pub fn close_diff(&mut self) {
         self.diff_window = None;
-        self.diff_dragged = false;
     }
 
     /// Switch between the side-by-side compare (`true`) and unified view.
@@ -2360,9 +2731,9 @@ impl Tui {
 
     pub fn open_approval(&mut self, detail: String) {
         // The request must be answerable: dismiss anything covering it.
-        self.overlay = false;
         self.close_diff();
         self.info_window = None;
+        ring_bell();
         self.push(Entry::Info(format!("Approval requested:\n{}", detail)));
         self.pending_approval = Some(detail);
     }
@@ -2380,7 +2751,6 @@ impl Tui {
         subtitle: impl Into<String>,
         body: impl Into<String>,
     ) {
-        self.overlay = false;
         self.close_diff();
         self.info_window = Some(InfoWindow {
             title: title.into(),
@@ -2531,11 +2901,16 @@ impl Tui {
         match e {
             Entry::User(t)
             | Entry::Assistant(t)
-            | Entry::Reasoning(t)
             | Entry::Info(t)
             | Entry::Error(t) => t.len(),
+            Entry::Reasoning(th) => th.text.len(),
             Entry::ToolCall { name, summary } => name.len() + summary.len(),
-            Entry::ToolResult { name, preview, .. } => name.len() + preview.len(),
+            Entry::ToolResult {
+                name, preview, output, ..
+            } => name.len() + preview.len() + output.len(),
+            Entry::Command {
+                summary, output, ..
+            } => summary.len() + output.len(),
             Entry::ToolDiff { name, files } => {
                 name.len()
                     + files
@@ -2543,32 +2918,57 @@ impl Tui {
                         .map(|f| f.path.len() + f.lines.iter().map(|l| l.text.len()).sum::<usize>())
                         .sum::<usize>()
             }
+            Entry::Plan(todos) => todos.iter().map(|t| t.content.len() + t.status.len()).sum(),
         }
     }
 
-    /// Wrap one entry into display lines.
+    /// Wrap one entry into display lines (collapsed view; test helper).
+    #[cfg(test)]
     fn entry_lines(e: &Entry, width: u16) -> Vec<Line<'static>> {
+        Self::entry_lines_with(e, width, false)
+    }
+
+    fn entry_lines_with(e: &Entry, width: u16, expanded: bool) -> Vec<Line<'static>> {
         match e {
-            Entry::User(t) => vec![Line::from(Span::styled(
-                format!("{} {}", "›", t),
-                Style::default()
-                    .fg(crate::theme::get().user)
-                    .add_modifier(Modifier::BOLD),
-            ))],
-            Entry::Assistant(t) => {
-                crate::markdown::render_markdown(t, width.saturating_sub(2) as usize)
+            Entry::User(t) => {
+                let user = crate::theme::get().user;
+                let style = Style::default().fg(user).add_modifier(Modifier::BOLD);
+                let w = width.saturating_sub(2).max(10) as usize;
+                wrap_text(&clean_text(t), w)
+                    .into_iter()
+                    .map(|l| {
+                        Line::from(vec![
+                            Span::styled("▌ ", Style::default().fg(user)),
+                            Span::styled(l, style),
+                        ])
+                    })
+                    .collect()
             }
-            Entry::Reasoning(t) => wrap_text(t, width.saturating_sub(4) as usize)
-                .into_iter()
-                .map(|l| {
-                    Line::from(Span::styled(
-                        l,
+            Entry::Assistant(t) => {
+                crate::markdown::render_markdown(&clean_text(t), width.saturating_sub(2) as usize)
+            }
+            Entry::Reasoning(th) => {
+                let t = crate::theme::get();
+                let show = expanded || th.expanded;
+                let sign = if show { '-' } else { '+' };
+                let mut lines = vec![Line::from(vec![
+                    Span::styled(format!("{sign} "), Style::default().fg(t.accent2)),
+                    Span::styled(
+                        format!("Thought · {:.1}s", th.duration().as_secs_f64()),
                         Style::default()
-                            .fg(crate::theme::get().dim)
-                            .add_modifier(Modifier::ITALIC),
-                    ))
-                })
-                .collect(),
+                            .fg(t.gray)
+                            .add_modifier(Modifier::BOLD),
+                    ),
+                ])];
+                if show {
+                    let cleaned = clean_text(&th.text);
+                    let style = Style::default().fg(t.dim).add_modifier(Modifier::ITALIC);
+                    for l in wrap_text(&cleaned, width.saturating_sub(4) as usize) {
+                        lines.push(Line::from(Span::styled(format!("  {l}"), style)));
+                    }
+                }
+                lines
+            }
             Entry::ToolCall { name, summary } => vec![Line::from(vec![
                 Span::styled("● ", Style::default().fg(crate::theme::get().accent2)),
                 Span::styled(
@@ -2578,12 +2978,19 @@ impl Tui {
                         .add_modifier(Modifier::BOLD),
                 ),
                 Span::styled(
-                    format!(" {summary}"),
+                    format!(" {}", clean_text(summary)),
                     Style::default().fg(crate::theme::get().gray),
                 ),
             ])],
-            Entry::ToolResult { name, ok, preview } => {
+            Entry::ToolResult {
+                name,
+                ok,
+                preview,
+                output,
+                expanded: open,
+            } => {
                 let t = crate::theme::get();
+                let show_all = expanded || *open;
                 let color = if *ok { t.success } else { t.error };
                 let mut lines = vec![Line::from(vec![
                     Span::styled(if *ok { "✔ " } else { "✘ " }, Style::default().fg(color)),
@@ -2591,16 +2998,76 @@ impl Tui {
                 ])];
                 // The agent joins preview lines with " ⏎ "; split them back so
                 // a diff is one row per line and can carry diff colors.
-                let segs = preview_rows(preview);
-                for l in segs.iter().take(4) {
+                let source: &str = if show_all && !output.is_empty() {
+                    output
+                } else {
+                    preview
+                };
+                let cleaned = strip_tool_markers(&clean_text(source));
+                let segs = preview_rows(&cleaned);
+                let limit = if show_all { usize::MAX } else { 4 };
+                for l in segs.iter().take(limit) {
                     let style = diff_text_style(l).unwrap_or(Style::default().fg(t.gray));
-                    lines.push(Line::from(Span::styled(format!("  {l}"), style)));
+                    for wrapped in wrap_text(l, width.saturating_sub(2) as usize) {
+                        lines.push(Line::from(Span::styled(format!("  {wrapped}"), style)));
+                    }
                 }
                 let hidden = segs.len().saturating_sub(4);
-                if hidden > 0 {
+                if hidden > 0 && !show_all {
                     lines.push(Line::from(Span::styled(
-                        format!("  … +{hidden} lines (ctrl+o for full output)"),
+                        format!("  … +{hidden} lines (tap or ctrl+o for full output)"),
                         Style::default().fg(crate::theme::get().gray),
+                    )));
+                }
+                lines
+            }
+            Entry::Command {
+                summary,
+                output,
+                status,
+                expanded: open,
+            } => {
+                let t = crate::theme::get();
+                let (glyph, color) = match status {
+                    None => ("⌘ ", t.accent2),
+                    Some(true) => ("✔ ", t.success),
+                    Some(false) => ("✘ ", t.error),
+                };
+                let cmd = summary.strip_prefix("$ ").unwrap_or(summary);
+                let mut lines = vec![Line::from(vec![
+                    Span::styled(glyph, Style::default().fg(color).add_modifier(Modifier::BOLD)),
+                    Span::styled(
+                        clean_text(cmd),
+                        Style::default().fg(color).add_modifier(Modifier::BOLD),
+                    ),
+                ])];
+                let show_all = expanded || *open;
+                let cleaned = strip_tool_markers(&clean_text(output));
+                let segs = preview_rows(&cleaned);
+                let limit = if show_all { usize::MAX } else { 6 };
+                let hidden = segs.len().saturating_sub(limit);
+                // Running commands show the newest activity (the tail); finished
+                // ones show the head like any tool result.
+                let skip = if show_all || status.is_some() {
+                    0
+                } else {
+                    hidden
+                };
+                for l in segs.iter().skip(skip).take(limit) {
+                    let style = diff_text_style(l).unwrap_or(Style::default().fg(t.gray));
+                    for wrapped in wrap_text(l, width.saturating_sub(2) as usize) {
+                        lines.push(Line::from(Span::styled(format!("  {wrapped}"), style)));
+                    }
+                }
+                if hidden > 0 && !show_all {
+                    let hint = if status.is_none() {
+                        format!("  … +{hidden} earlier lines")
+                    } else {
+                        format!("  … +{hidden} lines · tap to expand")
+                    };
+                    lines.push(Line::from(Span::styled(
+                        hint,
+                        Style::default().fg(t.gray),
                     )));
                 }
                 lines
@@ -2635,7 +3102,33 @@ impl Tui {
                 lines.extend(diff_rows(files, width));
                 lines
             }
-            Entry::Info(t) => t
+            Entry::Plan(todos) => {
+                let t = crate::theme::get();
+                let mut lines = vec![Line::from(Span::styled(
+                    "Plan",
+                    Style::default()
+                        .fg(t.heading)
+                        .add_modifier(Modifier::BOLD),
+                ))];
+                for todo in todos {
+                    let (mark, color) = match todo.status.as_str() {
+                        "completed" => ("☑", t.success),
+                        "in_progress" => ("◐", t.warning),
+                        _ => ("☐", t.gray),
+                    };
+                    let style = if todo.status == "completed" {
+                        Style::default().fg(t.dim)
+                    } else {
+                        Style::default().fg(t.text)
+                    };
+                    lines.push(Line::from(vec![
+                        Span::styled(format!("  {mark} "), Style::default().fg(color)),
+                        Span::styled(clean_text(&todo.content), style),
+                    ]));
+                }
+                lines
+            }
+            Entry::Info(t) => clean_text(t)
                 .lines()
                 .map(|l| {
                     Line::from(Span::styled(
@@ -2644,7 +3137,7 @@ impl Tui {
                     ))
                 })
                 .collect(),
-            Entry::Error(t) => wrap_text(t, width.saturating_sub(2) as usize)
+            Entry::Error(t) => wrap_text(&clean_text(t), width.saturating_sub(2) as usize)
                 .into_iter()
                 .map(|l| {
                     Line::from(Span::styled(
@@ -2658,17 +3151,70 @@ impl Tui {
         }
     }
 
+    /// Drop cached lines from entry `idx` onward so the next frame re-wraps it.
+    fn invalidate_from(&mut self, idx: usize) {
+        if idx >= self.processed_entries {
+            return;
+        }
+        let keep: usize = self.entry_state[..idx].iter().map(|(_, n)| n).sum();
+        self.cached_lines.truncate(keep);
+        self.entry_state.truncate(idx);
+        self.processed_entries = idx;
+    }
+
+    /// Insert or update the live plan checklist in place.
+    pub fn set_plan(&mut self, todos: &[crate::tools::TodoItem]) {
+        if let Some(idx) = self
+            .entries
+            .iter()
+            .rposition(|e| matches!(e, Entry::Plan(_)))
+        {
+            self.entries[idx] = Entry::Plan(todos.to_vec());
+            self.invalidate_from(idx);
+        } else {
+            self.push(Entry::Plan(todos.to_vec()));
+        }
+    }
+
     /// Bring the render cache up to date.
     ///
     /// Only entries appended since the last frame — plus the growing
     /// streaming tail — are (re)wrapped; everything else is cached. Per-frame
     /// cost is O(new bytes), not O(transcript).
+    /// Transcript row range of entry `idx`, or `None` when out of range.
+    fn entry_rows(&self, idx: usize) -> Option<(usize, usize)> {
+        if idx >= self.processed_entries {
+            return None;
+        }
+        let start: usize = self.entry_state[..idx].iter().map(|(_, n)| n).sum();
+        Some((start, self.entry_state[idx].1))
+    }
+
+    /// Entry and offset owning transcript row `line`.
+    fn entry_at_row(&self, line: usize) -> Option<(usize, usize)> {
+        let mut start = 0usize;
+        for (i, (_, n)) in self.entry_state.iter().enumerate() {
+            if line < start + n {
+                return Some((i, line - start));
+            }
+            start += n;
+        }
+        None
+    }
+
     fn ensure_render_cache(&mut self, width: u16) {
-        if self.cache_width != width {
+        let key_changed = self.cache_width != width
+            || self.cache_theme != crate::theme::get().name
+            || self.cache_expanded != self.expanded;
+        if key_changed {
+            self.cache_expanded = self.expanded;
             self.cache_width = width;
+            self.cache_theme = crate::theme::get().name;
             self.cached_lines.clear();
             self.processed_entries = 0;
             self.entry_state.clear();
+            // Row/column selection is only meaningful for the old wrapping.
+            self.selection = None;
         }
         // Transcript cleared/truncated (/clear).
         while self.processed_entries > self.entries.len() {
@@ -2677,11 +3223,14 @@ impl Tui {
             let keep = self.cached_lines.len().saturating_sub(n);
             self.cached_lines.truncate(keep);
         }
-        // The last processed entry may have grown (streaming appends to it):
+        // The last processed entry may have grown (streaming appends to it) or
+        // may be a live thought whose elapsed-time header ticks every frame:
         // drop its cached lines so it gets re-wrapped below.
         if self.processed_entries > 0 {
             let idx = self.processed_entries - 1;
-            if Self::entry_len(&self.entries[idx]) != self.entry_state[idx].0 {
+            let live_clock =
+                matches!(&self.entries[idx], Entry::Reasoning(th) if th.done.is_none());
+            if live_clock || Self::entry_len(&self.entries[idx]) != self.entry_state[idx].0 {
                 self.processed_entries -= 1;
                 let (_, n) = self.entry_state.pop().unwrap_or((0, 0));
                 let keep = self.cached_lines.len().saturating_sub(n);
@@ -2691,7 +3240,7 @@ impl Tui {
         // Wrap any newly appended entries.
         while self.processed_entries < self.entries.len() {
             let e = &self.entries[self.processed_entries];
-            let lines = Self::entry_lines(e, width);
+            let lines = Self::entry_lines_with(e, width, self.expanded);
             let count = lines.len();
             let len = Self::entry_len(e);
             self.cached_lines.extend(lines);
@@ -2818,6 +3367,21 @@ impl Tui {
             .to_string()
     }
     pub fn draw(&mut self, f: &mut Frame) {
+        self.draw_inner(f);
+        // Last line of defence: no terminal control character may reach a cell.
+        let area = f.area();
+        for y in area.top()..area.bottom() {
+            for x in area.left()..area.right() {
+                if let Some(cell) = f.buffer_mut().cell_mut((x, y)) {
+                    if cell.symbol().chars().any(|c| c.is_control()) {
+                        cell.set_symbol(" ");
+                    }
+                }
+            }
+        }
+    }
+
+    fn draw_inner(&mut self, f: &mut Frame) {
         let area = f.area();
         self.last_screen = (area.width, area.height);
         // Every frame rebuilds the tap map, so stale hitboxes can never fire.
@@ -2829,12 +3393,6 @@ impl Tui {
         // before any project UI can be interacted with.
         if self.pending_trust.is_some() {
             self.draw_trust_modal(f, area);
-            return;
-        }
-
-        // Ctrl+O full-output overlay takes over the screen.
-        if self.overlay {
-            self.draw_overlay(f, area);
             return;
         }
 
@@ -2965,8 +3523,6 @@ impl Tui {
                     ),
                 ]);
                 f.render_widget(Paragraph::new(line), h);
-                // Tapping the slim header cycles the mode (same as Tab).
-                self.tap_targets.push((h, Tap::ModeChip));
             } else {
                 // A wider window may unlock a roomier logo; a narrower one must
                 // fall back so the art never clips mid-glyph.
@@ -3002,36 +3558,128 @@ impl Tui {
 
         // Transcript
         let width = transcript_area.width.max(20);
+        let key_changed = self.cache_width != width
+            || self.cache_theme != crate::theme::get().name
+            || self.cache_expanded != self.expanded;
+        let anchor = if key_changed && self.scroll > 0 {
+            self.entry_at_row(self.view_top)
+        } else {
+            None
+        };
         self.ensure_render_cache(width);
-        let lines = &self.cached_lines;
-        let total = lines.len() as u16;
-        let height = transcript_area.height;
-        let skip = self.scroll.min(total.saturating_sub(height) as usize);
-        let start = total.saturating_sub(height + skip as u16);
-        let shown: Vec<ListItem> = lines
-            .iter()
-            .skip(start as usize)
-            .map(|l| ListItem::new(l.clone()))
-            .collect();
-        let list = List::new(shown).block(Block::default().borders(Borders::NONE));
-        f.render_widget(list, transcript_area);
+        let total_lines = self.cached_lines.len();
+        let height = transcript_area.height as usize;
+        let max_scroll = total_lines.saturating_sub(height);
+        if let Some((idx, off)) = anchor {
+            if let Some((row_start, _)) = self.entry_rows(idx) {
+                self.scroll = max_scroll.saturating_sub(row_start + off);
+            }
+        } else if self.max_scroll != usize::MAX
+            && self.scroll > 0
+            && total_lines != self.view_total
+        {
+            // Keep the top visible row still while output arrives below.
+            // Only re-anchor when the content length actually changed —
+            // otherwise a fresh scroll input would be overwritten by the
+            // previous frame's `view_top`.
+            if total_lines > self.view_total {
+                self.unseen = true;
+            }
+            self.scroll = max_scroll.saturating_sub(self.view_top);
+        }
+        self.scroll = self.scroll.min(max_scroll);
+        if self.scroll == 0 {
+            self.unseen = false;
+        }
+        let start = max_scroll.saturating_sub(self.scroll);
+        self.max_scroll = max_scroll;
+        self.view_top = start;
+        self.view_total = total_lines;
 
-        // Scroll hint + position indicator when the transcript is released
-        // from the bottom, so the user can tell how far back they are.
-        if self.scroll > 0 {
-            let t = crate::theme::get();
-            let hint = Span::styled(
-                format!(" ↑ {} lines · esc release ", self.scroll),
-                Style::default().fg(t.warning).add_modifier(Modifier::BOLD),
-            );
-            let r = Rect::new(
+        for row in 0..height {
+            let Some(line) = self.cached_lines.get(start + row) else {
+                break;
+            };
+            let rect = Rect::new(
                 transcript_area.x,
-                transcript_area.y,
+                transcript_area.y + row as u16,
                 transcript_area.width,
                 1,
             );
-            let p = Paragraph::new(Line::from(hint)).alignment(ratatui::layout::Alignment::Right);
-            f.render_widget(p, r);
+            f.render_widget(line.clone(), rect);
+            // Thought blocks, live commands and tool results are tap-toggleable
+            // anywhere on their rows.
+            if let Some((entry_idx, _)) = self.entry_at_row(start + row) {
+                let toggles = matches!(
+                    self.entries.get(entry_idx),
+                    Some(
+                        Entry::Reasoning(_)
+                            | Entry::Command { .. }
+                            | Entry::ToolResult { .. }
+                    )
+                );
+                if toggles {
+                    self.tap_targets
+                        .push((rect, Tap::ToggleEntry(entry_idx)));
+                }
+            }
+        }
+
+        // Text selection highlight (drag over the transcript).
+        if let Some((a, b)) = self.selection {
+            let (from, to) = (a.min(b), a.max(b));
+            let t = crate::theme::get();
+            for row in 0..height {
+                let idx = start + row;
+                if idx < from.0 || idx > to.0 {
+                    continue;
+                }
+                let Some(cols) = self.selected_columns(idx) else {
+                    continue;
+                };
+                let x_from = transcript_area.x + cols.start as u16;
+                let x_to = transcript_area
+                    .x
+                    .saturating_add(cols.end.min(transcript_area.width as usize) as u16)
+                    .min(transcript_area.right());
+                for x in x_from..x_to {
+                    if let Some(cell) = f
+                        .buffer_mut()
+                        .cell_mut((x, transcript_area.y + row as u16))
+                    {
+                        cell.set_bg(t.accent2);
+                        cell.set_fg(t.overlay);
+                    }
+                }
+            }
+        }
+
+        // Small "new output / bottom" pill is the only tap target for jumping
+        // back to the live tail.
+        if self.scroll > 0 {
+            let t = crate::theme::get();
+            let label = if self.unseen {
+                " ↓ new output "
+            } else {
+                " ↓ bottom "
+            };
+            let w = UnicodeWidthStr::width(label) as u16;
+            let r = Rect::new(
+                transcript_area.right().saturating_sub(w),
+                transcript_area.bottom().saturating_sub(1),
+                w.min(transcript_area.width),
+                1,
+            );
+            f.render_widget(
+                Paragraph::new(Line::from(Span::styled(
+                    label,
+                    Style::default()
+                        .fg(t.overlay)
+                        .bg(t.warning)
+                        .add_modifier(Modifier::BOLD),
+                ))),
+                r,
+            );
             // Tapping it jumps back to the live tail.
             self.tap_targets.push((r, Tap::ScrollHint));
         }
@@ -3042,6 +3690,31 @@ impl Tui {
 
         let cursor_ok = self.pending_approval.is_none();
         let comp_inner_w = composer_area.width.saturating_sub(2).max(10) as usize;
+        let inner_h = composer_area.height.saturating_sub(2).max(1) as usize;
+        let rows = if self.input.is_empty() {
+            Vec::new()
+        } else {
+            wrap_composer(&self.input, comp_inner_w)
+        };
+        // Caret geometry (row, col) from the prefix before the caret.
+        let prefix: String = self
+            .input
+            .chars()
+            .take(self.cursor.min(self.input.chars().count()))
+            .collect();
+        let (caret_row, caret_col) = if prefix.is_empty() {
+            (0usize, 0usize)
+        } else {
+            let segs = wrap_composer(&prefix, comp_inner_w);
+            let last = segs.last().map(String::as_str).unwrap_or("");
+            (segs.len().saturating_sub(1), UnicodeWidthStr::width(last))
+        };
+        // Keep the caret row in view when the draft is taller than the box.
+        let row_offset = if rows.len() > inner_h {
+            caret_row.saturating_sub(inner_h.saturating_sub(1))
+        } else {
+            0
+        };
         let text: Vec<Line> = if self.input.is_empty() && !cursor_ok {
             vec![Line::from(Span::styled(
                 "waiting for approval — y / a / n",
@@ -3057,8 +3730,10 @@ impl Tui {
         } else {
             // Rendered from the exact same wrapped rows used for height and
             // cursor math — spaces can never disappear again.
-            wrap_composer(&self.input, comp_inner_w)
-                .into_iter()
+            rows.iter()
+                .skip(row_offset)
+                .take(inner_h)
+                .cloned()
                 .map(Line::from)
                 .collect()
         };
@@ -3084,21 +3759,23 @@ impl Tui {
                 ),
             ])
         };
+        let pill_w = UnicodeWidthStr::width(self.mode.label()) as u16 + 2;
+        self.tap_targets.push((
+            Rect::new(composer_area.x + 1, composer_area.y, pill_w, 1),
+            Tap::ModeChip,
+        ));
         let composer = Paragraph::new(text)
             .block(rounded().border_style(comp_style).title(comp_title.clone()));
         f.render_widget(composer, composer_area);
-        if cursor_ok && !self.input.is_empty() {
-            // Place the caret at `self.cursor` (char count from start).
-            let inner_w = composer_area.width.saturating_sub(2).max(10) as usize;
-            let prefix: String = self.input.chars().take(self.cursor).collect();
-            let segs = wrap_composer(&prefix, inner_w);
-            let last = segs.last().map(String::as_str).unwrap_or("");
-            let col = UnicodeWidthStr::width(last) as u16;
+        if cursor_ok {
+            // Place the caret at `self.cursor` (char count from start), even
+            // when the composer is empty so typing starts visibly.
+            let col = (caret_col as u16).min(composer_area.width.saturating_sub(2));
             let row = composer_area.y
                 + 1
-                + ((segs.len().saturating_sub(1)) as u16)
+                + (caret_row.saturating_sub(row_offset) as u16)
                     .min(composer_area.height.saturating_sub(2));
-            let x = composer_area.x + 1 + col.min(composer_area.width.saturating_sub(2));
+            let x = composer_area.x + 1 + col;
             f.set_cursor_position((x, row));
         }
 
@@ -3147,11 +3824,6 @@ impl Tui {
         }
         f.render_widget(Paragraph::new(Line::from(hint_spans)), hints_area);
 
-        // Approval modal floats over everything else.
-        if let Some(detail) = self.pending_approval.clone() {
-            self.draw_approval_modal(f, area, &detail);
-        }
-
         // Footer: brand + mode chip + activity on the left; context meter +
         // subtitle right-aligned in a second column.
         let cols = Layout::horizontal([Constraint::Percentage(55), Constraint::Percentage(45)])
@@ -3167,15 +3839,11 @@ impl Tui {
         } else {
             String::from("  ")
         };
-        let chip_w = UnicodeWidthStr::width(mode_chip.as_str()) as u16;
-        // Tapping the brand or mode chip in the footer toggles banner / mode.
+        // Tapping the brand in the footer toggles the banner; only the mode
+        // pill on the composer border cycles the mode.
         self.tap_targets.push((
             Rect::new(footer_area.x, footer_area.y, brand_w, 1),
             Tap::FooterBrand,
-        ));
-        self.tap_targets.push((
-            Rect::new(footer_area.x + brand_w, footer_area.y, chip_w, 1),
-            Tap::ModeChip,
         ));
         let mut spans = vec![
             Span::styled(
@@ -3245,7 +3913,8 @@ impl Tui {
             let avail = (cols[1].width as usize).saturating_sub(sub.chars().count() + FIXED);
             let slots = avail.clamp(2, 10);
             let left = 100 - pct;
-            let tail = format!(" {:>3}% ", left);
+            let mark = if self.ctx_estimated { "~" } else { "" };
+            let tail = format!("{:>4}% ", format!("{mark}{left}"));
             let label = if slots >= 6 { "ctx " } else { "" };
             meter_spans.push(Span::styled(
                 label,
@@ -3268,6 +3937,12 @@ impl Tui {
 
         if let Some(dash_rect) = dash_area {
             self.draw_dashboard(f, dash_rect);
+        }
+
+        // Approval sheet draws after footer/dashboard so its keys and tap
+        // targets win over the brand and dashboard underneath it.
+        if let Some(detail) = self.pending_approval.clone() {
+            self.draw_approval_modal(f, area, &detail);
         }
 
         // Diagnostics dialogs float over the finished frame so the transcript
@@ -3563,9 +4238,7 @@ impl Tui {
         let no_idx = lines.len();
         lines.push(Line::from(key_hint("n/N", "No — exit")));
 
-        let height = (lines.len() as u16 + 2)
-            .min(area.height.saturating_sub(2))
-            .max(6);
+        let height = (lines.len() as u16 + 2).min(area.height).max(6);
         let rect = Rect {
             x: area.x + (area.width.saturating_sub(width)) / 2,
             y: area.y + (area.height.saturating_sub(height)) / 3,
@@ -3600,16 +4273,52 @@ impl Tui {
         }
     }
 
-    /// Centered approval dialog: detail + y/a/n options.
+    /// Bottom-sheet approval dialog: detail + y/a/n options, full content
+    /// width so the composer and footer underneath are cleanly replaced.
     fn draw_approval_modal(&mut self, f: &mut Frame, area: Rect, detail: &str) {
-        // Never wider than the screen: a fixed 40-col minimum clips the
-        // y/a/n buttons off portrait phones.
-        let width = Self::modal_width(area.width);
-        let wrapped = wrap_text(detail, width.saturating_sub(4) as usize);
-        let height = (wrapped.len() as u16 + 5).min(area.height.saturating_sub(2));
+        let width = area.width;
+        let inner_w = width.saturating_sub(2);
+        let mut wrapped = wrap_text(detail, width.saturating_sub(4) as usize);
+        // Lay the key hints out in as many rows as the width needs, so the
+        // buttons are never clipped off a narrow phone screen.
+        let buttons = [
+            ("y", "yes"),
+            ("a", "always"),
+            ("n", "no"),
+            ("esc", "cancel"),
+        ];
+        let button_w = |key: &str, label: &str| -> u16 {
+            (key.chars().count() + label.chars().count() + 3) as u16
+        };
+        let mut key_rows: Vec<Vec<(&str, &str)>> = Vec::new();
+        let mut cur_row: Vec<(&str, &str)> = Vec::new();
+        let mut cur_w = 0u16;
+        for &(key, label) in &buttons {
+            let w = button_w(key, label);
+            let sep = if cur_row.is_empty() { 0 } else { 3 };
+            if !cur_row.is_empty() && cur_w + sep + w > inner_w {
+                key_rows.push(std::mem::take(&mut cur_row));
+                cur_w = 0;
+            }
+            let sep = if cur_row.is_empty() { 0 } else { 3 };
+            cur_w += sep + w;
+            cur_row.push((key, label));
+        }
+        if !cur_row.is_empty() {
+            key_rows.push(cur_row);
+        }
+        // Never let a long detail push the answer buttons off-screen.
+        let max_detail = (area.height as usize).saturating_sub(4 + key_rows.len());
+        if wrapped.len() > max_detail {
+            wrapped.truncate(max_detail.saturating_sub(1));
+            wrapped.push("…".to_string());
+        }
+        let height = (wrapped.len() as u16 + 2 + key_rows.len() as u16 + 2).min(area.height);
+        // Bottom sheet: sits over the composer/footer so the transcript above
+        // stays readable while deciding.
         let rect = Rect {
             x: area.x + (area.width.saturating_sub(width)) / 2,
-            y: area.y + (area.height.saturating_sub(height)) / 3,
+            y: area.y + area.height.saturating_sub(height),
             width,
             height,
         };
@@ -3632,22 +4341,16 @@ impl Tui {
             lines.push(Line::from(Span::styled(l, Style::default().fg(theme.gray))));
         }
         lines.push(Line::from(String::new()));
-        let mut keys: Vec<Span> = Vec::new();
-        for (i, (key, label)) in [
-            ("y", "yes"),
-            ("a", "always"),
-            ("n", "no"),
-            ("esc", "cancel"),
-        ]
-        .iter()
-        .enumerate()
-        {
-            if i > 0 {
-                keys.push(Span::styled("   ", Style::default()));
+        for row in &key_rows {
+            let mut keys: Vec<Span> = Vec::new();
+            for (i, &(key, label)) in row.iter().enumerate() {
+                if i > 0 {
+                    keys.push(Span::styled("   ", Style::default()));
+                }
+                keys.extend(key_hint(key, label));
             }
-            keys.extend(key_hint(key, label));
+            lines.push(Line::from(keys));
         }
-        lines.push(Line::from(keys));
         let block = panel(
             Some(Line::from(vec![
                 Span::styled("⚠ ", Style::default().fg(theme.warning)),
@@ -3662,36 +4365,25 @@ impl Tui {
             Some(theme.warning),
         );
         f.render_widget(Clear, rect);
-        f.render_widget(
-            Paragraph::new(lines)
-                .block(block)
-                .wrap(Wrap { trim: false }),
-            rect,
-        );
-        // Make the key-cap buttons tappable: their layout is deterministic
-        // (leading space, " key label", 3-col separators) so we can mirror
-        // the x offsets instead of pixel-locating rendered spans.
-        let mut x = rect.x + 1;
-        let inner_w = rect.width.saturating_sub(2);
-        for (key, label) in [
-            ("y", "yes"),
-            ("a", "always"),
-            ("n", "no"),
-            ("esc", "cancel"),
-        ] {
-            let w = (key.chars().count() + label.chars().count() + 3) as u16;
-            if x + w > rect.x + 1 + inner_w {
-                break;
+        f.render_widget(Paragraph::new(lines).block(block), rect);
+        // Mirror the same key-cap layout for tap targets. Drop footer/dashboard
+        // targets first: they sit under the sheet and must not fire blindly.
+        self.tap_targets.clear();
+        let first_key_y = rect.y + rect.height.saturating_sub(1 + key_rows.len() as u16);
+        for (row_idx, row) in key_rows.iter().enumerate() {
+            let mut x = rect.x + 1;
+            for &(key, label) in row {
+                let w = button_w(key, label);
+                let c = match key {
+                    "y" => Tap::Approval('y'),
+                    "a" => Tap::Approval('a'),
+                    "n" => Tap::Approval('n'),
+                    _ => Tap::Approval('\x1b'), // esc
+                };
+                self.tap_targets
+                    .push((Rect::new(x, first_key_y + row_idx as u16, w, 1), c));
+                x += w + 3;
             }
-            let c = match key {
-                "y" => Tap::Approval('y'),
-                "a" => Tap::Approval('a'),
-                "n" => Tap::Approval('n'),
-                _ => Tap::Approval('\x1b'), // esc
-            };
-            self.tap_targets
-                .push((Rect::new(x, rect.y + rect.height - 2, w, 1), c));
-            x += w + 3; // trailing separator
         }
     }
 
@@ -3779,92 +4471,6 @@ impl Tui {
             self.tap_targets
                 .push((Rect::new(x, rect.y + rect.height - 2, w, 1), tap));
             x += w + 3;
-        }
-    }
-
-    /// Ctrl+O overlay: recent tool activity expanded in full, scrollable.
-    fn draw_overlay(&mut self, f: &mut Frame, area: Rect) {
-        let theme = crate::theme::get();
-        f.render_widget(Clear, area);
-        // Any tap inside the overlay dismisses it (same as Esc).
-        self.tap_targets.push((area, Tap::OverlayClose));
-        let block = panel(
-            Some(Line::from(vec![
-                Span::styled("⚙ ", Style::default().fg(theme.accent2)),
-                Span::styled(
-                    "tool output",
-                    Style::default()
-                        .fg(theme.accent2)
-                        .add_modifier(Modifier::BOLD),
-                ),
-                Span::styled("  esc/ctrl+o close ", Style::default().fg(theme.dim)),
-            ])),
-            Some(theme.accent2),
-        );
-        let inner = block.inner(area);
-        let inner_w = inner.width.max(20);
-        // Collect the last tool entries, newest last.
-        let mut lines: Vec<Line> = Vec::new();
-        for e in &self.entries {
-            match e {
-                Entry::ToolCall { name, summary } => {
-                    lines.push(Line::from(vec![
-                        Span::styled("● ", Style::default().fg(theme.accent2)),
-                        Span::styled(
-                            name.to_string(),
-                            Style::default()
-                                .fg(theme.accent2)
-                                .add_modifier(Modifier::BOLD),
-                        ),
-                        Span::styled(format!(" {summary}"), Style::default().fg(theme.gray)),
-                    ]));
-                }
-                Entry::ToolResult { name, ok, preview } => {
-                    let color = if *ok { theme.success } else { theme.error };
-                    lines.push(Line::from(Span::styled(
-                        format!("{} {name}", if *ok { "✔" } else { "✘" }),
-                        Style::default().fg(color).add_modifier(Modifier::BOLD),
-                    )));
-                    for seg in preview_rows(preview) {
-                        let style = diff_text_style(seg)
-                            .unwrap_or(Style::default().fg(theme.gray));
-                        for l in wrap_text(seg, inner_w.saturating_sub(2) as usize) {
-                            lines.push(Line::from(Span::styled(format!("  {l}"), style)));
-                        }
-                    }
-                    lines.push(Line::from(Span::raw(String::new())));
-                }
-                Entry::ToolDiff { files, .. } => {
-                    lines.extend(diff_rows(files, inner_w));
-                    lines.push(Line::from(Span::raw(String::new())));
-                }
-                _ => {}
-            }
-        }
-        if lines.is_empty() {
-            lines.push(Line::from(Span::styled(
-                "no tool output yet",
-                Style::default().fg(theme.dim),
-            )));
-        }
-        let total_lines = lines.len();
-        let visible = inner.height as usize;
-        let max_scroll = total_lines.saturating_sub(visible);
-        let skip = self.overlay_scroll.min(max_scroll);
-        let start = total_lines.saturating_sub(visible + skip);
-        let shown = &lines[start..start + visible.min(total_lines - start)];
-        f.render_widget(Paragraph::new(shown.to_vec()).block(block), area);
-        // Scrollbar hint on the right edge of the panel.
-        if max_scroll > 0 {
-            let mut sb = ScrollbarState::new(max_scroll).position(skip);
-            f.render_stateful_widget(
-                Scrollbar::new(ScrollbarOrientation::VerticalRight)
-                    .style(Style::default().fg(theme.border))
-                    .begin_symbol(None)
-                    .end_symbol(None),
-                inner,
-                &mut sb,
-            );
         }
     }
 
@@ -4235,8 +4841,22 @@ impl Tui {
     }
 
     fn draw_picker(&mut self, f: &mut Frame, area: Rect, p: &mut Picker) {
-        self.last_picker = Some(area);
         let theme = crate::theme::get();
+        let idxs = p.filtered();
+        // Bottom sheet: content-sized, capped width, anchored to the bottom
+        // edge so the rest of the screen stays quiet above it.
+        let width = area.width.min(78);
+        let visible = idxs
+            .len()
+            .clamp(1, area.height.saturating_sub(6).max(1) as usize);
+        let height = (visible as u16 + 4).min(area.height);
+        let rect = Rect {
+            x: area.x + area.width.saturating_sub(width) / 2,
+            y: area.bottom().saturating_sub(height),
+            width,
+            height,
+        };
+        self.last_picker = Some(rect);
         let block = panel(
             Some(Line::from(vec![
                 Span::styled("◇ ", Style::default().fg(theme.accent)),
@@ -4250,8 +4870,9 @@ impl Tui {
             ])),
             Some(theme.accent),
         );
-        let inner = block.inner(area);
-        f.render_widget(block, area);
+        let inner = block.inner(rect);
+        f.render_widget(Clear, rect);
+        f.render_widget(block, rect);
         if inner.height == 0 || inner.width == 0 {
             return;
         }
@@ -4271,7 +4892,6 @@ impl Tui {
             rows[0],
         );
 
-        let idxs = p.filtered();
         let max = rows[1].height as usize;
         let sel_pos = idxs.iter().position(|i| *i == p.selected).unwrap_or(0);
         let start = sel_pos.saturating_sub(max / 2);
@@ -4403,14 +5023,7 @@ impl Tui {
         } else if key.kind == crossterm::event::KeyEventKind::Repeat {
             return Action::None;
         }
-        // When input was set directly (e.g. tests), cursor may still be 0
-        // while input is non-empty. Move to end in that case.
-        let char_count = self.input.chars().count();
-        if self.cursor == 0 && char_count > 0 {
-            self.cursor = char_count;
-        } else {
-            self.cursor = self.cursor.min(char_count);
-        }
+        self.cursor = self.cursor.min(self.input.chars().count());
 
         // Folder trust is the first gate: no other key does anything until
         // the user trusts the folder or declines.
@@ -4476,33 +5089,6 @@ impl Tui {
             return Action::None;
         }
 
-        // Ctrl+O output overlay takes over all keys.
-        if self.overlay {
-            return match key.code {
-                KeyCode::Esc | KeyCode::Char('o') => {
-                    if key.code == KeyCode::Char('o')
-                        && !key.modifiers.contains(KeyModifiers::CONTROL)
-                        && !self.input.is_empty()
-                    {
-                        Action::None
-                    } else {
-                        self.overlay = false;
-                        self.overlay_scroll = 0;
-                        Action::None
-                    }
-                }
-                KeyCode::Up => {
-                    self.overlay_scroll += 5;
-                    Action::None
-                }
-                KeyCode::Down => {
-                    self.overlay_scroll = self.overlay_scroll.saturating_sub(5);
-                    Action::None
-                }
-                _ => Action::None,
-            };
-        }
-
         // Input modal (API keys / model ids) takes over all keys.
         if self.input_modal.is_some() {
             return self.on_input_modal_key(key);
@@ -4511,18 +5097,9 @@ impl Tui {
         // Modal approval takes over all keys.
         if self.pending_approval.is_some() {
             return match key.code {
-                KeyCode::Char('y') | KeyCode::Char('Y') => {
-                    self.pending_approval = None;
-                    Action::Approve(true)
-                }
-                KeyCode::Char('a') | KeyCode::Char('A') => {
-                    self.pending_approval = None;
-                    Action::ApproveAlways
-                }
-                KeyCode::Char('n') | KeyCode::Char('N') | KeyCode::Esc => {
-                    self.pending_approval = None;
-                    Action::Approve(false)
-                }
+                KeyCode::Char('y' | 'Y') => self.answer_approval('y'),
+                KeyCode::Char('a' | 'A') => self.answer_approval('a'),
+                KeyCode::Char('n' | 'N') | KeyCode::Esc => self.answer_approval('n'),
                 _ => Action::None,
             };
         }
@@ -4622,6 +5199,10 @@ impl Tui {
                 if key.modifiers.contains(KeyModifiers::CONTROL) {
                     match c {
                         'c' | 'd' => {
+                            if self.selection.is_some() {
+                                self.copy_selection();
+                                return Action::None;
+                            }
                             // Double-press: first press clears the
                             // composer (or warns), second within 2s quits.
                             let now = Instant::now();
@@ -4633,6 +5214,8 @@ impl Tui {
                                 return Action::Quit;
                             }
                             if !self.input.is_empty() {
+                                let draft = self.expand_pastes(&self.input);
+                                self.record_history(&draft);
                                 self.input.clear();
                                 self.cursor_home();
                                 self.pastes.clear();
@@ -4645,12 +5228,58 @@ impl Tui {
                         }
                         'b' => Action::ToggleBanner,
                         'o' => {
-                            self.overlay = true;
-                            self.overlay_scroll = 0;
+                            self.expanded = !self.expanded;
+                            self.set_status(if self.expanded {
+                                "details expanded — ctrl+o collapses"
+                            } else {
+                                "details collapsed"
+                            });
+                            Action::None
+                        }
+                        'a' => {
+                            self.cursor_home();
+                            Action::None
+                        }
+                        'e' => {
+                            self.cursor_end();
+                            Action::None
+                        }
+                        'k' => {
+                            let at = Self::char_byte_offset(&self.input, self.cursor);
+                            self.input.truncate(at);
+                            Action::None
+                        }
+                        'u' => {
+                            let at = Self::char_byte_offset(&self.input, self.cursor);
+                            self.input.drain(..at);
+                            self.cursor = 0;
+                            Action::None
+                        }
+                        'w' => {
+                            let end = self.cursor.min(self.input.chars().count());
+                            self.cursor_word_left();
+                            let start = Self::char_byte_offset(&self.input, self.cursor);
+                            let stop = Self::char_byte_offset(&self.input, end);
+                            self.input.replace_range(start..stop, "");
                             Action::None
                         }
                         _ => Action::None,
                     }
+                } else if c == '?' && self.input.is_empty() {
+                    self.open_info(
+                        "Shortcuts",
+                        "keyboard reference",
+                        "enter send · shift+enter newline\n\
+↑/↓ history (or move inside a multi-line draft)\n\
+←/→ move caret · ctrl+←/→ word · home/end line\n\
+ctrl+a/e start/end · ctrl+u/k/w delete line/after/word\n\
+ctrl+o expand tool output and thinking\n\
+ctrl+b banner · tab cycle mode · esc interrupt / clear\n\
+pageup/pagedown scroll transcript · mouse wheel scrolls\n\
+drag to select text, ctrl+c copies, esc clears\n\
+? this help",
+                    );
+                    Action::None
                 } else {
                     self.insert_char(c);
                     self.slash_sel = 0;
@@ -4665,41 +5294,138 @@ impl Tui {
                 }
                 Action::None
             }
+            KeyCode::Delete => {
+                if self.delete_at() {
+                    self.slash_sel = 0;
+                    self.at_sel = 0;
+                }
+                Action::None
+            }
             KeyCode::Left => {
                 // Move the caret backward one char (unless a popup owns keys).
                 if !self.at_popup_active() && !self.slash_popup_active() {
-                    self.cursor_left();
+                    if key.modifiers.contains(KeyModifiers::CONTROL) {
+                        self.cursor_word_left();
+                    } else {
+                        self.cursor_left();
+                    }
                 }
                 Action::None
             }
             KeyCode::Right => {
                 if !self.at_popup_active() && !self.slash_popup_active() {
-                    self.cursor_right();
+                    if key.modifiers.contains(KeyModifiers::CONTROL) {
+                        self.cursor_word_right();
+                    } else {
+                        self.cursor_right();
+                    }
                 }
                 Action::None
             }
             KeyCode::Esc => self.esc_pressed(),
-            // Scrolling lives on PageUp/PageDown only — the arrow keys are
-            // fully reserved for prompt-history recall.
-            KeyCode::Up => {
-                self.history_up();
+            KeyCode::Home if self.input.is_empty() => {
+                self.scroll = self.max_scroll;
+                Action::None
+            }
+            KeyCode::End if self.input.is_empty() => {
+                self.scroll = 0;
+                self.unseen = false;
+                Action::None
+            }
+            KeyCode::Home => {
+                self.cursor_home();
+                Action::None
+            }
+            KeyCode::End => {
                 self.cursor_end();
+                Action::None
+            }
+            // Up/Down browse multi-line drafts first, then prompt history.
+            KeyCode::Up => {
+                if !self.cursor_line(true) {
+                    self.history_up();
+                    self.cursor_end();
+                }
                 Action::None
             }
             KeyCode::Down => {
-                self.history_down();
-                self.cursor_end();
+                if !self.cursor_line(false) {
+                    self.history_down();
+                    self.cursor_end();
+                }
                 Action::None
             }
             KeyCode::PageUp if self.scrollable() => {
-                self.page_up(20);
+                let n = self.page();
+                self.page_up(n);
                 Action::None
             }
             KeyCode::PageDown => {
-                self.page_down(20);
+                let n = self.page();
+                self.page_down(n);
                 Action::None
             }
             _ => Action::None,
+        }
+    }
+
+    /// Convert touch/mouse events into UI actions. Returns an `Action` for the
+    /// host to run (e.g. confirming a tapped picker row), or `None` when the
+    /// event was consumed purely by the TUI (scrolling, selection, caret).
+    ///
+    /// Only the wheel scrolls. Termux reports finger swipes as wheel events
+    /// too, so a held button is always a real pointer: dragging it selects
+    /// text, and moving the pointer does nothing.
+    pub fn on_mouse(&mut self, me: MouseEvent) -> Option<Action> {
+        let pos = Position::new(me.column, me.row);
+        match me.kind {
+            MouseEventKind::ScrollUp | MouseEventKind::ScrollDown => {
+                let up = me.kind == MouseEventKind::ScrollUp;
+                let n = self.wheel_rows(up, cfg!(target_os = "android"), Instant::now());
+                self.scroll_rows(up, n);
+                None
+            }
+            MouseEventKind::Down(MouseButton::Left) => {
+                self.press = Some(pos);
+                self.selection = None;
+                None
+            }
+            MouseEventKind::Drag(MouseButton::Left) => {
+                self.drag_to(pos);
+                None
+            }
+            MouseEventKind::Up(MouseButton::Left) => {
+                // A tap ends where it began. Anything else was a drag and must
+                // not press whatever it was released on.
+                let start = self.press.take().unwrap_or(pos);
+                if start.y != pos.y || self.target_at(start) != self.target_at(pos) {
+                    return None;
+                }
+                self.tap(pos)
+            }
+            _ => None,
+        }
+    }
+
+    /// Scroll whatever is on top: a dialog, the picker, or the transcript.
+    fn scroll_rows(&mut self, up: bool, n: usize) {
+        if self.pending_trust.is_some()
+            || self.input_modal.is_some()
+            || self.pending_approval.is_some()
+        {
+            return;
+        }
+        let delta = if up { -(n as isize) } else { n as isize };
+        if self.info_window.is_some() {
+            self.scroll_info(delta);
+        } else if self.diff_window.is_some() {
+            self.scroll_diff(delta);
+        } else if let Some(p) = self.picker.as_mut() {
+            p.scroll_selection(delta);
+        } else if up {
+            self.page_up(n);
+        } else {
+            self.page_down(n);
         }
     }
 
@@ -4707,197 +5433,145 @@ impl Tui {
         true
     }
 
-    /// Convert touch/mouse events into UI actions. Returns an `Action` for the
-    /// host to run (e.g. confirming a tapped picker row), or `None` when the
-    /// event was consumed purely by the TUI (scrolling, caret placement).
-    pub fn on_mouse(&mut self, me: MouseEvent) -> Option<Action> {
-        // Touch swipes and mouse wheels both arrive as scroll events. An
-        // open picker is modal, so they move its selection instead of the
-        // transcript underneath.
-        match me.kind {
-            MouseEventKind::ScrollUp => {
-                if self.info_window.is_some() {
-                    self.scroll_info(-3);
-                } else if self.diff_window.is_some() {
-                    self.scroll_diff(-3);
-                } else if self.picker.is_some() {
-                    if let Some(p) = self.picker.as_mut() {
-                        p.scroll_selection(-3);
-                    }
-                } else {
-                    self.page_up(3);
-                }
-                return None;
-            }
-            MouseEventKind::ScrollDown => {
-                if self.info_window.is_some() {
-                    self.scroll_info(3);
-                } else if self.diff_window.is_some() {
-                    self.scroll_diff(3);
-                } else if self.picker.is_some() {
-                    if let Some(p) = self.picker.as_mut() {
-                        p.scroll_selection(3);
-                    }
-                } else {
-                    self.page_down(3);
-                }
-                return None;
-            }
-            MouseEventKind::ScrollRight | MouseEventKind::ScrollLeft => return None,
-            _ => {}
-        }
+    /// True while something covers the transcript and owns the input.
+    fn modal_open(&self) -> bool {
+        self.pending_trust.is_some()
+            || self.info_window.is_some()
+            || self.diff_window.is_some()
+            || self.input_modal.is_some()
+            || self.picker.is_some()
+            || self.pending_approval.is_some()
+    }
 
-        // Drag-to-scroll: right-button drag everywhere (a desktop stand-in
-        // for two-finger scrolling), plus left drag only on Android where a
-        // finger swipe arrives as a left-button drag. Plain pointer motion
-        // and desktop single-finger/left drags must never scroll.
-        match me.kind {
-            MouseEventKind::Down(MouseButton::Left) => {
-                if cfg!(target_os = "android") {
-                    self.last_mouse_row = Some(me.row);
-                }
-                self.picker_dragged = false;
-                self.diff_dragged = false;
-                self.info_dragged = false;
-                return None;
-            }
-            MouseEventKind::Down(MouseButton::Right) => {
-                self.last_mouse_row = Some(me.row);
-                self.picker_dragged = false;
-                self.diff_dragged = false;
-                self.info_dragged = false;
-                return None;
-            }
-            MouseEventKind::Drag(_) | MouseEventKind::Moved => {
-                // Only scroll while a drag-scroll button actually started one;
-                // bare hover/pointing keeps `last_mouse_row` None.
-                if let Some(prev_row) = self.last_mouse_row.replace(me.row) {
-                    let delta = me.row as isize - prev_row as isize;
-                    if delta != 0 {
-                        if self.info_window.is_some() {
-                            self.info_dragged = true;
-                            self.scroll_info(-delta);
-                        } else if self.diff_window.is_some() {
-                            self.diff_dragged = true;
-                            self.scroll_diff(-delta);
-                        } else if self.picker.is_some() {
-                            self.picker_dragged = true;
-                            if let Some(p) = self.picker.as_mut() {
-                                p.scroll_selection(delta);
-                            }
-                        } else if delta > 0 {
-                            self.page_down(delta as usize);
-                        } else {
-                            self.page_up((-delta) as usize);
-                        }
-                    }
-                }
-                return None;
-            }
-            MouseEventKind::Up(MouseButton::Left) => {
-                // A drag must not also fire the row it ended on.
-                self.last_mouse_row = None;
-                if self.info_dragged {
-                    self.info_dragged = false;
-                    return None;
-                }
-                if self.diff_dragged {
-                    self.diff_dragged = false;
-                    return None;
-                }
-                if self.picker.is_some() && self.picker_dragged {
-                    self.picker_dragged = false;
-                    return None;
-                }
-                self.picker_dragged = false;
-            }
-            MouseEventKind::Up(_) => {
-                self.last_mouse_row = None;
-                self.picker_dragged = false;
-                self.diff_dragged = false;
-                self.info_dragged = false;
-                return None;
-            }
-            _ => {}
+    /// Extend the text selection to `pos`. Only a drag that began on the
+    /// transcript selects.
+    fn drag_to(&mut self, pos: Position) {
+        let (Some(press), Some(area)) = (self.press, self.last_transcript) else {
+            return;
+        };
+        if !area.contains(press) || self.modal_open() {
+            return;
         }
-        let pos = Position::new(me.column, me.row);
+        let cell = |p: Position| {
+            (
+                self.view_top + usize::from(p.y.clamp(area.y, area.bottom() - 1) - area.y),
+                usize::from(p.x.clamp(area.x, area.right() - 1) - area.x),
+            )
+        };
+        let anchor = self.selection.map_or_else(|| cell(press), |(a, _)| a);
+        self.selection = Some((anchor, cell(pos)));
+        self.set_status("ctrl+c copies the selection · esc clears it");
+    }
 
-        // Tap targets registered by the last frame (topmost wins). Floating
-        // popups register last, so their rows beat any chrome they cover.
+    /// Selected columns of transcript row `row`, past the marker gutter.
+    fn selected_columns(&self, row: usize) -> Option<std::ops::Range<usize>> {
+        let (a, b) = self.selection?;
+        let (from, to) = (a.min(b), a.max(b));
+        if row < from.0 || row > to.0 {
+            return None;
+        }
+        let start = if row == from.0 { from.1 } else { 0 };
+        let end = if row == to.0 { to.1 + 1 } else { usize::MAX };
+        Some(start..end)
+    }
+
+    /// The selection as text. shortcut: a wrapped line copies as its screen
+    /// rows, track soft wraps if joined lines are ever needed (`/copy` already
+    /// gives the whole answer unwrapped).
+    fn selected_text(&self) -> String {
+        let rows: Vec<String> = self
+            .cached_lines
+            .iter()
+            .enumerate()
+            .filter_map(|(i, line)| {
+                let cols = self.selected_columns(i)?;
+                let mut col = 0;
+                let text: String = line
+                    .spans
+                    .iter()
+                    .flat_map(|s| s.content.chars())
+                    .filter(|c| {
+                        let at = col;
+                        col += UnicodeWidthChar::width(*c).unwrap_or(0);
+                        cols.contains(&at)
+                    })
+                    .collect();
+                Some(text.trim_end().to_string())
+            })
+            .collect();
+        rows.join("\n").trim_matches('\n').to_string()
+    }
+
+    fn copy_selection(&mut self) {
+        let text = self.selected_text();
+        self.selection = None;
+        if text.is_empty() {
+            return self.clear_status();
+        }
+        self.set_status(match crate::clipboard::copy(&text) {
+            Ok(()) => "selection copied".to_string(),
+            Err(e) => format!("copy failed: {e:#}"),
+        });
+    }
+
+    /// Topmost tappable region under `pos` (later ones are drawn on top).
+    fn target_at(&self, pos: Position) -> Option<&(Rect, Tap)> {
+        self.tap_targets.iter().rev().find(|(r, _)| r.contains(pos))
+    }
+
+    /// A click or touch at `pos`, matched against the last drawn frame.
+    fn tap(&mut self, pos: Position) -> Option<Action> {
         if let Some(action) = self.tap_hit(pos) {
             return Some(action);
         }
 
-        // The info dialog is modal: a tap outside it must not reach the UI
-        // underneath.
-        if self.info_window.is_some() {
+        // Tapping inside an open picker selects + confirms that row.
+        if self.picker.is_some() {
+            let area = self.last_picker.filter(|a| a.contains(pos))?;
+            return self.picker_tap_row(pos.y, area);
+        }
+
+        // Dialogs are modal: a tap must not reach the UI underneath.
+        if self.modal_open() {
             return None;
         }
 
-        // Tapping inside an open picker selects + confirms that row.
-        if self.picker.is_some() {
-            if let Some(area) = self.last_picker {
-                if area.contains(pos) {
-                    return self.picker_tap_row(me.row, area);
-                }
-            }
-        }
-
         // Tapping inside the composer repositions the editing caret.
-        if let Some(c) = self.last_composer {
-            if c.contains(pos) {
-                self.caret_to_tap(c, me.column, me.row);
-                return None;
-            }
+        if let Some(c) = self.last_composer.filter(|c| c.contains(pos)) {
+            self.caret_to_tap(c, pos.x, pos.y);
         }
-
         None
     }
 
-    /// Hit-test the tap map registered by the most recent frame, topmost
-    /// first (later registrations draw over earlier ones). Returns the
-    /// `Action` the tap should trigger, or `None` when nothing matches.
+    /// Run the tap target under `pos`. Returns the `Action` the tap should
+    /// trigger, or `None` when nothing matches.
     fn tap_hit(&mut self, pos: Position) -> Option<Action> {
-        // Find topmost hit without a second mutable borrow while matching.
-        let hit = self
-            .tap_targets
-            .iter()
-            .rev()
-            .find(|(r, _)| r.contains(pos))
-            .map(|(_, t)| t.clone());
-        match hit? {
-            // Mode pill in the composer title, slim header or footer —
-            // same as pressing Tab.
+        let (_, hit) = self.target_at(pos).cloned()?;
+        match hit {
+            // Mode pill in the composer title — same as pressing Tab.
             Tap::ModeChip => Some(Action::CycleMode),
-            // The banner band or footer brand — same as Ctrl+B.
-            Tap::Banner | Tap::FooterBrand => {
+            // The banner band — same as Ctrl+B.
+            Tap::Banner => {
                 self.toggle_banner();
                 Some(Action::None)
             }
-            // "↑ N lines · esc release" — jump back to the live tail.
+            // The "↓ N lines" pill — jump back to the live tail.
             Tap::ScrollHint => {
                 self.scroll = 0;
                 Some(Action::None)
             }
-            // Overlay (Ctrl+O) — tapping anywhere dismisses it.
-            Tap::OverlayClose => {
-                self.overlay = false;
-                Some(Action::None)
-            }
-            // Diff window — tapping anywhere dismisses it.
             Tap::DiffClose => {
                 self.close_diff();
                 Some(Action::None)
             }
+            Tap::FooterBrand => {
+                self.toggle_banner();
+                Some(Action::None)
+            }
             // Hint chips stand in for their keys on touch screens.
             Tap::HintChip(i) => self.hint_chip_action(i),
-            Tap::Approval(c) => match c {
-                'y' => Some(Action::Approve(true)),
-                'a' => Some(Action::ApproveAlways),
-                'n' => Some(Action::Approve(false)),
-                // esc — same as the modal's Esc handling: deny and close.
-                _ => Some(Action::Approve(false)),
-            },
+            // Buttons press their key, so a tap and a keystroke cannot drift.
+            Tap::Approval(c) => Some(self.answer_approval(c)),
             Tap::Trust(trust) => {
                 self.pending_trust = None;
                 Some(Action::TrustFolder(trust))
@@ -4912,8 +5586,7 @@ impl Tui {
             }
             // Confirm the input modal with its current value.
             Tap::InputConfirm => {
-                let value = self.input_modal.as_ref().map(|m| m.value.clone())?;
-                self.input_modal = None;
+                let value = self.input_modal.take()?.value;
                 Some(Action::InputSubmit(value))
             }
             // Cancel the input modal without submitting.
@@ -4924,6 +5597,25 @@ impl Tui {
             // Floating suggestion popups: row taps complete the entry; the
             // tap is consumed (border included) without falling through.
             Tap::SlashPopup | Tap::AtPopup => self.popup_tap(pos),
+            // Transcript blocks with expandable bodies toggle in place.
+            Tap::ToggleEntry(idx) => {
+                self.toggle_entry(idx);
+                Some(Action::None)
+            }
+        }
+    }
+
+    /// Answer the open approval request. Every path must clear it: a request
+    /// left on screen could be answered twice, and the spare "yes" would then
+    /// approve the *next* action unseen.
+    fn answer_approval(&mut self, key: char) -> Action {
+        if self.pending_approval.take().is_none() {
+            return Action::None;
+        }
+        match key {
+            'y' => Action::Approve(true),
+            'a' => Action::ApproveAlways,
+            _ => Action::Approve(false),
         }
     }
 
@@ -4944,7 +5636,7 @@ impl Tui {
                 Some(Action::None)
             }
             "ctrl+o" => {
-                self.overlay = true;
+                self.expanded = !self.expanded;
                 Some(Action::None)
             }
             "ctrl+c" => Some(Action::Quit),
@@ -5016,9 +5708,9 @@ impl Tui {
             if idxs.is_empty() {
                 return None;
             }
-            // Items live below the top border + filter row and above the
-            // footer row: border(1) + filter(1) + footer(1).
-            let max = area.height.saturating_sub(3) as usize;
+            // Border(2) + filter row(1) + footer row(1) leave height - 4
+            // item rows, matching draw_picker.
+            let max = area.height.saturating_sub(4) as usize;
             if max == 0 {
                 return None;
             }
@@ -5144,6 +5836,13 @@ pub fn enter_tui() -> std::io::Result<()> {
         EnableBracketedPaste,
         EnableMouseCapture
     )?;
+    // crossterm enables any-motion tracking (1003) with capture; hover events
+    // are noise on mobile. Keep button/drag events (1002) only.
+    {
+        use std::io::Write;
+        write!(stdout, "\x1b[?1003l\x1b[?1002h")?;
+        stdout.flush()?;
+    }
     Ok(())
 }
 
@@ -5197,66 +5896,57 @@ where
         .map_err(|e| anyhow::anyhow!("terminal init failed: {e}"))?;
 
     loop {
+        // Drain worker events even with no key activity (streaming output,
+        // interrupts, approvals), then draw the updated state once.
+        if !on_action(tui, Action::None) {
+            break;
+        }
+        if tui.tick_due() && !tui.is_busy() && tui.fx.kind != crate::effects::EffectKind::Off {
+            tui.fx.tick();
+        }
         terminal
             .draw(|f| tui.draw(f))
             .map_err(|e| anyhow::anyhow!("draw failed: {e}"))?;
 
-        // Poll with a short timeout so the spinner can tick while idle.
         if !event::poll(Duration::from_millis(TICK_MS))
             .map_err(|e| anyhow::anyhow!("poll failed: {e}"))?
         {
-            // Give the host a chance to drain background worker events even
-            // with no key activity — this is what makes streamed output,
-            // spinner animation and interrupts work without key presses.
-            if tui.tick_due() {
-                if !tui.is_busy() && tui.fx.kind != crate::effects::EffectKind::Off {
-                    tui.fx.tick();
-                }
-                let _ = on_action(tui, Action::None);
-            }
             continue;
         }
-
-        match event::read().map_err(|e| anyhow::anyhow!("read failed: {e}"))? {
-            crossterm::event::Event::Key(key) => {
-                // Termux sends both Press and Release; only act on Press.
-                if key.kind != KeyEventKind::Press {
-                    continue;
-                }
-                let action = tui.on_key(key);
-                match action {
-                    Action::None => {}
-                    other => {
-                        if !on_action(tui, other) {
-                            break;
+        // Batch queued input (wheel bursts, drags) before the next redraw.
+        loop {
+            let ev = event::read().map_err(|e| anyhow::anyhow!("read failed: {e}"))?;
+            let stop = match ev {
+                crossterm::event::Event::Key(key) => {
+                    // Termux sends both Press and Release; only act on Press.
+                    if key.kind != KeyEventKind::Press {
+                        false
+                    } else {
+                        match tui.on_key(key) {
+                            Action::None => false,
+                            other => !on_action(tui, other),
                         }
                     }
                 }
-            }
-            crossterm::event::Event::Paste(text) => {
-                // Multi-line clipboard content arrives as one event thanks to
-                // bracketed paste — insert it verbatim, never auto-submit.
-                tui.insert_paste(&text);
-                let _ = on_action(tui, Action::None);
-            }
-            crossterm::event::Event::Mouse(me) => {
-                // Touch swipes scroll the transcript; taps choose picker rows
-                // or reposition the composer caret (see on_mouse).
-                if let Some(action) = tui.on_mouse(me) {
-                    match action {
-                        Action::None => {}
-                        other => {
-                            if !on_action(tui, other) {
-                                break;
-                            }
-                        }
-                    }
-                } else {
-                    let _ = on_action(tui, Action::None);
+                crossterm::event::Event::Paste(text) => {
+                    tui.insert_paste(&text);
+                    false
                 }
+                crossterm::event::Event::Mouse(me) => match tui.on_mouse(me) {
+                    Some(action) if !matches!(action, Action::None) => !on_action(tui, action),
+                    _ => false,
+                },
+                crossterm::event::Event::Resize(_, _) => false,
+                _ => false,
+            };
+            if stop {
+                return Ok(());
             }
-            crossterm::event::Event::Resize(_, _) => {}
-            _ => {}
+            if !event::poll(Duration::ZERO)
+                .map_err(|e| anyhow::anyhow!("poll failed: {e}"))?
+            {
+                break;
+            }
         }
     }
 
@@ -5415,7 +6105,7 @@ mod tests {
     #[test]
     fn exit_alias_is_suggested() {
         let mut tui = Tui::new();
-        tui.input = "/ex".into();
+        tui.set_input("/ex");
         let matches = tui.slash_matches();
         assert!(!matches.is_empty(), "/exit must appear in suggestions");
         let entries = tui.slash_entries();
@@ -5453,7 +6143,7 @@ mod tests {
         let mut t = Tui::new();
         // 11-char word hits the 10-cell inner-width clamp → wraps onto a
         // second row; the collapsing wrapper undercounted rows like this.
-        t.input = format!("{} b", "a".repeat(10));
+        t.set_input(format!("{} b", "a".repeat(10)));
         assert_eq!(t.composer_height(12, 30), 4, "2 wrapped rows + borders");
         // And the rendered rows match the height math exactly.
         assert_eq!(wrap_composer(&t.input, 10), vec!["aaaaaaaaaa", "b"]);
@@ -5465,22 +6155,22 @@ mod tests {
         // Empty → minimum 3 rows (border + 1 line + border).
         assert_eq!(t.composer_height(80, 30), 3);
         // One wrapped line of text still fits in the base box.
-        t.input = "hello world".into();
+        t.set_input("hello world");
         assert_eq!(t.composer_height(80, 30), 3);
         // Explicit lines expand the box line-by-line; the trailing newline
         // adds a final empty row for the cursor.
-        t.input = "l1\nl2\nl3\nl4\n".into();
+        t.set_input("l1\nl2\nl3\nl4\n");
         assert_eq!(
             t.composer_height(80, 30),
             7,
             "4 lines + trailing blank + borders"
         );
         // Long single token wraps and counts as multiple rows.
-        t.input = "x".repeat(200);
+        t.set_input("x".repeat(200));
         let h = t.composer_height(40, 30);
         assert!(h > 3, "wrapped long line must grow the box: {h}");
         // Cap: never eats the whole screen.
-        t.input = "y\n".repeat(100);
+        t.set_input("y\n".repeat(100));
         assert_eq!(t.composer_height(80, 30), 14, "hard cap");
         // Tiny terminal keeps at least the minimum.
         assert_eq!(t.composer_height(80, 8), 3);
@@ -5526,7 +6216,7 @@ mod tests {
     #[test]
     fn hand_typed_chip_lookalike_stays_literal() {
         let mut t = Tui::new();
-        t.input = "see [paste #7 +2 lines] ok".into();
+        t.set_input("see [paste #7 +2 lines] ok");
         t.cursor_end();
         match t.on_key(key(KeyCode::Enter, KeyModifiers::NONE)) {
             Action::Submit(s) => assert_eq!(s, "see [paste #7 +2 lines] ok"),
@@ -5660,6 +6350,8 @@ mod tests {
             name: "run".into(),
             ok: true,
             preview: "1\n2\n3\n4\n5\n6".into(),
+            output: String::new(),
+            expanded: false,
         };
         let lines = Tui::entry_lines(&long, 80);
         assert_eq!(lines.len(), 1 + 4 + 1, "header + 4 rows + hint");
@@ -5676,6 +6368,8 @@ mod tests {
             name: "run".into(),
             ok: true,
             preview: "a\nb".into(),
+            output: String::new(),
+            expanded: false,
         };
         assert_eq!(Tui::entry_lines(&short, 80).len(), 1 + 2, "no hint when nothing hidden");
     }
@@ -5695,6 +6389,15 @@ mod tests {
         assert!(Tui::hint_line(60).starts_with(" enter send"));
     }
 
+    fn wheel(t: &mut Tui, kind: MouseEventKind) {
+        // On Android the first event of a gesture is held; a real swipe sends
+        // a second one right away.
+        let n = if cfg!(target_os = "android") { 2 } else { 1 };
+        for _ in 0..n {
+            t.on_mouse(mouse(kind, 0, 0));
+        }
+    }
+
     #[test]
     fn mouse_scroll_moves_transcript() {
         let mut t = Tui::new();
@@ -5703,15 +6406,30 @@ mod tests {
         }
         t.scroll = 10;
         // ScrollDown moves toward the newest content (decreases offset).
-        t.on_mouse(mouse(MouseEventKind::ScrollDown, 0, 0));
+        wheel(&mut t, MouseEventKind::ScrollDown);
         assert!(t.scroll < 10, "scroll down should move toward newest");
         // ScrollUp scrolls back toward older content.
-        t.on_mouse(mouse(MouseEventKind::ScrollUp, 0, 0));
+        wheel(&mut t, MouseEventKind::ScrollUp);
         assert_eq!(t.scroll, 10, "scroll up undoes the scroll");
         // Horizontal wheel events are ignored without side effects.
         t.on_mouse(mouse(MouseEventKind::ScrollRight, 0, 0));
         t.on_mouse(mouse(MouseEventKind::ScrollLeft, 0, 0));
         assert_eq!(t.scroll, 10, "horizontal scroll must do nothing");
+    }
+
+    #[test]
+    fn lone_touch_wheel_is_held_until_a_second_event() {
+        if !cfg!(target_os = "android") {
+            return;
+        }
+        let mut t = Tui::new();
+        t.scroll = 10;
+        t.on_mouse(mouse(MouseEventKind::ScrollUp, 0, 0));
+        assert_eq!(t.scroll, 10, "a lone touch event is a brush, not a scroll");
+        t.on_mouse(mouse(MouseEventKind::ScrollUp, 0, 0));
+        assert_eq!(t.scroll, 12, "a second event in the same swipe scrolls");
+        t.on_mouse(mouse(MouseEventKind::ScrollUp, 0, 0));
+        assert_eq!(t.scroll, 13, "further events scroll one row each");
     }
 
     #[test]
@@ -5732,26 +6450,23 @@ mod tests {
         );
         assert_eq!(t.picker.as_ref().unwrap().selected, 1);
 
-        t.on_mouse(mouse(MouseEventKind::ScrollDown, 10, 10));
-        assert_eq!(
-            t.picker.as_ref().unwrap().selected,
-            5,
+        wheel(&mut t, MouseEventKind::ScrollDown);
+        assert!(
+            t.picker.as_ref().unwrap().selected > 1,
             "wheel must move the picker selection, not the transcript"
         );
         assert_eq!(t.scroll, 10, "transcript must stay put behind the picker");
 
-        t.on_mouse(mouse(MouseEventKind::ScrollUp, 10, 10));
+        wheel(&mut t, MouseEventKind::ScrollUp);
         assert_eq!(t.picker.as_ref().unwrap().selected, 1);
 
+        // Right-button drag no longer scrolls anything.
         t.on_mouse(mouse(MouseEventKind::Down(MouseButton::Right), 10, 10));
         t.on_mouse(mouse(MouseEventKind::Moved, 10, 12));
-        assert_eq!(
-            t.picker.as_ref().unwrap().selected,
-            4,
-            "right-button drag must scroll by its row delta"
-        );
-        let action = t.on_mouse(mouse(MouseEventKind::Up(MouseButton::Right), 10, 12));
-        assert!(action.is_none(), "a drag must not select the row it ends on");
+        assert_eq!(t.picker.as_ref().unwrap().selected, 1);
+        assert!(t
+            .on_mouse(mouse(MouseEventKind::Up(MouseButton::Right), 10, 12))
+            .is_none());
         assert!(t.picker.is_some(), "the picker stays open after scrolling");
     }
 
@@ -5845,7 +6560,7 @@ mod tests {
     #[test]
     fn composer_tap_moves_caret_near_tapped_point() {
         let mut t = Tui::new();
-        t.input = "hello world".into();
+        t.set_input("hello world");
         t.cursor = t.input.chars().count();
         t.last_composer = Some(Rect::new(0, 20, 40, 3));
         // Tap the first character cell (x=1, inner row 0 → y=21).
@@ -5865,7 +6580,7 @@ mod tests {
     #[test]
     fn slash_popup_tap_completes_tapped_command() {
         let mut t = Tui::new();
-        t.input = "/".into();
+        t.set_input("/");
         // Popup of 6 visible rows: border, rows 1..6, bottom border.
         let rect = Rect::new(0, 10, 40, 8);
         t.last_slash_popup = Some(rect);
@@ -5883,7 +6598,7 @@ mod tests {
     #[test]
     fn slash_popup_tap_on_border_is_consumed_but_keeps_popup() {
         let mut t = Tui::new();
-        t.input = "/mo".into();
+        t.set_input("/mo");
         let rect = Rect::new(0, 10, 40, 8);
         t.last_slash_popup = Some(rect);
         t.tap_targets.push((rect, Tap::SlashPopup));
@@ -5897,7 +6612,7 @@ mod tests {
     #[test]
     fn slash_popup_tap_outside_leaves_composer_intact() {
         let mut t = Tui::new();
-        t.input = "/mo".into();
+        t.set_input("/mo");
         t.cursor = 3;
         t.last_slash_popup = Some(Rect::new(0, 10, 40, 8));
         // Tap well below the popup (composer area) — no popup, no completion.
@@ -5910,7 +6625,7 @@ mod tests {
     fn at_popup_tap_completes_tapped_file() {
         let mut t = Tui::new();
         t.set_files(vec!["src/main.rs".into(), "README.md".into()]);
-        t.input = "@".into();
+        t.set_input("@");
         t.cursor = 1;
         let rect = Rect::new(0, 10, 40, 8);
         t.last_at_popup = Some(rect);
@@ -5927,7 +6642,7 @@ mod tests {
     fn at_popup_tap_outside_falls_through() {
         let mut t = Tui::new();
         t.set_files(vec!["src/main.rs".into()]);
-        t.input = "@".into();
+        t.set_input("@");
         t.cursor = 1;
         let rect = Rect::new(0, 10, 40, 8);
         t.last_at_popup = Some(rect);
@@ -5945,7 +6660,7 @@ mod tests {
         // completion fires instead of the scroll-to-bottom.
         let mut t = Tui::new();
         t.set_files(vec!["src/main.rs".into(), "README.md".into()]);
-        t.input = "@".into();
+        t.set_input("@");
         t.cursor = 1;
         let rect = Rect::new(0, 10, 40, 8);
         // The underlying chip is registered first (drawn earlier).
@@ -5985,13 +6700,6 @@ mod tests {
             .push((Rect::new(0, 0, 10, 1), Tap::ScrollHint));
         let _ = t.on_mouse(mouse(MouseEventKind::Up(MouseButton::Left), 5, 0));
         assert_eq!(t.scroll, 0);
-        // Overlay tap dismisses the overlay.
-        t.tap_targets.clear();
-        t.overlay = true;
-        t.tap_targets
-            .push((Rect::new(0, 0, 10, 1), Tap::OverlayClose));
-        let _ = t.on_mouse(mouse(MouseEventKind::Up(MouseButton::Left), 5, 0));
-        assert!(!t.overlay);
     }
 
     #[test]
@@ -6025,7 +6733,7 @@ mod tests {
         );
         // Idle Esc keeps its old single-press semantics (clears the composer).
         t.set_busy(false, "");
-        t.input = "draft".into();
+        t.set_input("draft");
         assert!(matches!(
             t.on_key(key(KeyCode::Esc, KeyModifiers::NONE)),
             Action::Interrupt
@@ -6060,7 +6768,7 @@ mod tests {
     #[test]
     fn hint_chip_tap_submits_and_interrupts() {
         let mut t = Tui::new();
-        t.input = "hello".into();
+        t.set_input("hello");
         t.cursor = 5;
         // "enter" is chip 0 in the full chip list.
         t.tap_targets
@@ -6072,7 +6780,7 @@ mod tests {
         assert!(t.input.is_empty(), "composer cleared after submit tap");
         // "esc" chip mirrors the real Esc: clears input + signals interrupt.
         t.tap_targets.clear();
-        t.input = "draft".into();
+        t.set_input("draft");
         t.tap_targets
             .push((Rect::new(0, 0, 6, 1), Tap::HintChip(1)));
         assert!(matches!(
@@ -6125,32 +6833,32 @@ mod tests {
     }
 
     #[test]
-    fn drag_scrolls_transcript_and_tap_clears_it() {
+    fn drag_selects_text_and_never_scrolls() {
         let mut t = Tui::new();
+        for i in 0..10 {
+            t.push(Entry::Info(format!("line {i}")));
+        }
+        t.last_transcript = Some(Rect::new(0, 0, 40, 10));
+        t.scroll = 3;
         // Plain pointing never scrolls.
         t.on_mouse(mouse(MouseEventKind::Moved, 0, 4));
-        assert_eq!(t.scroll, 0, "bare pointer motion must not scroll");
-        // Desktop single-finger/left drag does not scroll either.
-        t.on_mouse(mouse(MouseEventKind::Down(MouseButton::Left), 0, 10));
-        t.on_mouse(mouse(MouseEventKind::Moved, 0, 7));
-        t.on_mouse(mouse(MouseEventKind::Up(MouseButton::Left), 0, 7));
-        assert_eq!(
-            t.scroll,
-            if cfg!(target_os = "android") { 3 } else { 0 },
-            "left drag scrolls only on Android touch"
-        );
-        t.scroll = 0;
-        // Right-button drag stands in for two-finger scroll on desktop.
+        assert_eq!(t.scroll, 3, "bare pointer motion must not scroll");
+        // Left drag selects text, without scrolling.
+        t.on_mouse(mouse(MouseEventKind::Down(MouseButton::Left), 0, 2));
+        t.on_mouse(mouse(MouseEventKind::Drag(MouseButton::Left), 8, 4));
+        assert_eq!(t.scroll, 3, "dragging must not scroll");
+        let ((a, _), (b, _)) = t.selection.expect("drag selects text");
+        assert_eq!((a, b), (2, 4));
+        // Releasing on another row does not fire a tap.
+        assert!(t
+            .on_mouse(mouse(MouseEventKind::Up(MouseButton::Left), 8, 4))
+            .is_none());
+        // Right-button drag does nothing either.
+        t.selection = None;
         t.on_mouse(mouse(MouseEventKind::Down(MouseButton::Right), 0, 10));
-        t.on_mouse(mouse(MouseEventKind::Moved, 0, 7));
+        t.on_mouse(mouse(MouseEventKind::Drag(MouseButton::Right), 0, 7));
         assert_eq!(t.scroll, 3);
-        // Dragging back down scrolls toward the live tail.
-        t.on_mouse(mouse(MouseEventKind::Moved, 0, 10));
-        assert_eq!(t.scroll, 0);
-        // Releasing ends the drag; a later stray Moved must not scroll.
-        t.on_mouse(mouse(MouseEventKind::Up(MouseButton::Right), 0, 10));
-        t.on_mouse(mouse(MouseEventKind::Moved, 0, 4));
-        assert_eq!(t.scroll, 0, "no drag active after release");
+        assert!(t.selection.is_none(), "only the left button selects");
     }
 
     #[test]
@@ -6248,22 +6956,22 @@ mod tests {
     fn popup_only_while_typing_command_name() {
         let mut t = Tui::new();
         assert!(!t.slash_popup_active());
-        t.input = "/".into();
+        t.set_input("/");
         assert!(t.slash_popup_active());
-        t.input = "/comp".into();
+        t.set_input("/comp");
         assert!(t.slash_popup_active());
         // Space (args) closes the popup.
-        t.input = "/provider use x".into();
+        t.set_input("/provider use x");
         assert!(!t.slash_popup_active());
         // Non-slash input never opens it.
-        t.input = "hello".into();
+        t.set_input("hello");
         assert!(!t.slash_popup_active());
     }
 
     #[test]
     fn tab_completes_highlighted_command() {
         let mut t = Tui::new();
-        t.input = "/mod".into();
+        t.set_input("/mod");
         let model = SLASH_COMMANDS
             .iter()
             .position(|(c, _)| *c == "/model")
@@ -6284,7 +6992,7 @@ mod tests {
         for completion_key in [KeyCode::Tab, KeyCode::Enter] {
             let mut t = Tui::new();
             t.set_custom_cmds(vec![("custom".into(), "a custom command".into())]);
-            t.input = "/ski".into();
+            t.set_input("/ski");
             let matches = t.slash_matches();
             assert_eq!(matches.len(), 1);
             assert_eq!(t.slash_entries()[matches[0]].cmd, "/skills");
@@ -6309,11 +7017,11 @@ mod tests {
         // Plugin/custom commands must be visible before the six-row popup
         // window runs out of space.
         assert_eq!(t.slash_entries()[0].cmd, "/Ponytail");
-        t.input = "/pony".into();
+        t.set_input("/pony");
         let matches = t.slash_matches();
         assert_eq!(matches.len(), 1);
         assert_eq!(t.slash_entries()[matches[0]].cmd, "/Ponytail");
-        t.input = "/MODEL".into();
+        t.set_input("/MODEL");
         assert!(t
             .slash_matches()
             .iter()
@@ -6323,14 +7031,14 @@ mod tests {
     #[test]
     fn enter_completes_partial_but_submits_exact() {
         let mut t = Tui::new();
-        t.input = "/clea".into();
+        t.set_input("/clea");
         match t.on_key(key(KeyCode::Enter, KeyModifiers::NONE)) {
             Action::None => {}
             other => panic!("enter should complete, got {other:?}"),
         }
         assert_eq!(t.input, "/clear ");
         // Now the input exactly equals a command: Enter must submit it.
-        t.input = "/clear".into();
+        t.set_input("/clear");
         match t.on_key(key(KeyCode::Enter, KeyModifiers::NONE)) {
             Action::Submit(s) => assert_eq!(s, "/clear"),
             other => panic!("expected submit, got {other:?}"),
@@ -6340,7 +7048,7 @@ mod tests {
     #[test]
     fn arrows_navigate_popup_instead_of_scrolling() {
         let mut t = Tui::new();
-        t.input = "/".into();
+        t.set_input("/");
         t.on_key(key(KeyCode::Down, KeyModifiers::NONE));
         assert_eq!(t.slash_sel, 1);
         t.on_key(key(KeyCode::Up, KeyModifiers::NONE));
@@ -6356,7 +7064,7 @@ mod tests {
     #[test]
     fn selection_resets_when_input_changes() {
         let mut t = Tui::new();
-        t.input = "/c".into();
+        t.set_input("/c");
         t.on_key(key(KeyCode::Down, KeyModifiers::NONE)); // sel=1
         t.on_key(key(KeyCode::Char('l'), KeyModifiers::NONE)); // "/cl"
         assert_eq!(t.slash_sel, 0);
@@ -6379,9 +7087,9 @@ mod tests {
             "README.md".into(),
         ]);
         assert!(!t.at_popup_active());
-        t.input = "@".into();
+        t.set_input("@");
         assert!(t.at_popup_active(), "bare @ opens the list");
-        t.input = "@too".into();
+        t.set_input("@too");
         assert!(t.at_popup_active());
         assert_eq!(t.at_matches_list().len(), 1, "only tools.rs matches");
         match t.on_key(key(KeyCode::Tab, KeyModifiers::NONE)) {
@@ -6392,28 +7100,27 @@ mod tests {
         // Space ends the token — popup closes.
         assert!(!t.at_popup_active());
         // '@' mid-word does not open the popup.
-        t.input = "email user@host.com".into();
+        t.set_input("email user@host.com");
         assert!(!t.at_popup_active() && t.at_matches_list().is_empty());
     }
 
     #[test]
-    fn ctrl_o_opens_output_overlay() {
+    fn ctrl_o_expands_and_collapses_details() {
         let mut t = Tui::new();
         t.push(Entry::ToolResult {
             name: "run_command".into(),
             ok: true,
             preview: "[exit: 0]\nall good".into(),
+            output: String::new(),
+            expanded: false,
         });
         match t.on_key(key(KeyCode::Char('o'), KeyModifiers::CONTROL)) {
             Action::None => {}
             other => panic!("ctrl+o should toggle silently, got {other:?}"),
         }
-        assert!(t.overlay);
-        match t.on_key(key(KeyCode::Esc, KeyModifiers::NONE)) {
-            Action::None => {}
-            other => panic!("esc closes overlay, got {other:?}"),
-        }
-        assert!(!t.overlay);
+        assert!(t.expanded);
+        t.on_key(key(KeyCode::Char('o'), KeyModifiers::CONTROL));
+        assert!(!t.expanded);
     }
 
     #[test]
@@ -6441,12 +7148,17 @@ mod tests {
         // Zero total is ignored (keeps default).
         t.set_usage(1_000, 0);
         assert_eq!(t.ctx_total, 128_000);
+        // Estimates are flagged until real usage arrives.
+        t.set_usage_estimate(2_000);
+        assert_eq!((t.ctx_used, t.ctx_estimated), (2_000, true));
+        t.set_usage(3_000, 0);
+        assert!(!t.ctx_estimated);
     }
 
     #[test]
     fn plain_typing_still_works_with_popup_logic() {
         let mut t = Tui::new();
-        t.input = "fix the bug".into();
+        t.set_input("fix the bug");
         assert!(matches!(
             t.on_key(key(KeyCode::Enter, KeyModifiers::NONE)),
             Action::Submit(_)
@@ -6454,7 +7166,7 @@ mod tests {
     }
 
     fn submit(t: &mut Tui, text: &str) {
-        t.input = text.into();
+        t.set_input(text);
         assert!(matches!(
             t.on_key(key(KeyCode::Enter, KeyModifiers::NONE)),
             Action::Submit(_)
@@ -6501,7 +7213,7 @@ mod tests {
         submit(&mut t, "old prompt");
         // ↑ recalls even when the composer has text — arrows are dedicated
         // to history (typed draft is saved for ↓).
-        t.input = "half-typed".into();
+        t.set_input("half-typed");
         t.on_key(key(KeyCode::Up, KeyModifiers::NONE));
         assert_eq!(t.input, "old prompt");
         // ↓ past the newest restores the saved draft.
@@ -7051,7 +7763,7 @@ mod tests {
         // The repl closure performs `tui.mode = tui.mode.next()` on this
         // action; on_key only reports the intent.
         // But with the slash popup open, Tab completes instead.
-        t.input = "/mod".into();
+        t.set_input("/mod");
         match t.on_key(key(KeyCode::Tab, KeyModifiers::NONE)) {
             Action::None => {}
             other => panic!("popup tab should complete silently, got {other:?}"),
@@ -7182,6 +7894,8 @@ mod tests {
             name: "read_file".into(),
             ok: true,
             preview: "src/main.rs".into(),
+            output: String::new(),
+            expanded: false,
         });
         let backend = TestBackend::new(100, 40);
         let mut terminal = Terminal::new(backend).unwrap();
@@ -7206,7 +7920,7 @@ mod tests {
             (
                 "slash popup",
                 Box::new(|t: &mut Tui| {
-                    t.input = "/th".into();
+                    t.set_input("/th");
                     t.cursor = 3;
                 }),
             ),
@@ -7296,9 +8010,14 @@ mod tests {
                 Box::new(|t: &mut Tui| {
                     t.entries
                         .push(Entry::User("wire the lsp tool into the agent".into()));
-                    t.entries.push(Entry::Reasoning(
-                        "MCP uses newline framing but LSP needs Content-Length headers.".into(),
-                    ));
+                    t.entries.push(Entry::Reasoning(Thought {
+                        text: "MCP uses newline framing but LSP needs Content-Length headers."
+                            .into(),
+                        started: Instant::now(),
+                        done: Some(Duration::from_millis(1100)),
+                        expanded: false,
+                        touched: false,
+                    }));
                     t.entries.push(Entry::Assistant(
                         "Found it. Lsp::notify writes the raw JSON body, so every server \
 rejects the handshake."
@@ -7338,6 +8057,8 @@ rejects the handshake."
                         name: "edit_file".into(),
                         ok: true,
                         preview: "edited src/lsp.rs".into(),
+                        output: String::new(),
+                        expanded: false,
                     });
                     t.entries.push(Entry::ToolCall {
                         name: "run_command".into(),
@@ -7347,9 +8068,15 @@ rejects the handshake."
                         name: "run_command".into(),
                         ok: true,
                         preview: "test result: ok. 8 passed; 0 failed".into(),
+                        output: String::new(),
+                        expanded: false,
                     });
                     t.entries.push(Entry::Assistant(
                         "Fixed and verified: clangd now returns the real error.".into(),
+                    ));
+                    t.entries.push(Entry::Assistant(
+                        "| Check | Status |\n|---|---|\n| lsp handshake | fixed |\n| tests | 8 passed |\n\n- [x] verified\n- [ ] ship"
+                            .into(),
                     ));
                 }),
             ),
@@ -7422,5 +8149,506 @@ rejects the handshake."
                 println!();
             }
         }
+    }
+    #[test]
+    fn caret_can_insert_at_start_of_nonempty_input() {
+        let mut t = Tui::new();
+        t.set_input("bc");
+        t.on_key(key(KeyCode::Home, KeyModifiers::NONE));
+        assert_eq!(t.cursor, 0);
+        t.on_key(key(KeyCode::Char('a'), KeyModifiers::NONE));
+        assert_eq!(t.input, "abc");
+        assert_eq!(t.cursor, 1);
+    }
+
+    #[test]
+    fn clearing_a_draft_saves_it_to_history() {
+        let mut t = Tui::new();
+        t.set_input("draft");
+        t.on_key(key(KeyCode::Esc, KeyModifiers::NONE));
+        assert!(t.input.is_empty());
+        t.on_key(key(KeyCode::Up, KeyModifiers::NONE));
+        assert_eq!(t.input, "draft");
+        // Same for Ctrl+C's first press.
+        t.on_key(key(KeyCode::Char('c'), KeyModifiers::CONTROL));
+        assert!(t.input.is_empty());
+        assert_eq!(t.history.last().map(String::as_str), Some("draft"));
+    }
+
+    #[test]
+    fn composer_editing_keys() {
+        let mut t = Tui::new();
+        t.set_input("alpha beta");
+        t.on_key(key(KeyCode::Delete, KeyModifiers::NONE));
+        assert_eq!(t.input, "alpha beta");
+        t.on_key(key(KeyCode::Home, KeyModifiers::NONE));
+        t.on_key(key(KeyCode::Delete, KeyModifiers::NONE));
+        assert_eq!(t.input, "lpha beta");
+        t.on_key(key(KeyCode::End, KeyModifiers::NONE));
+        t.on_key(key(KeyCode::Char('w'), KeyModifiers::CONTROL));
+        assert_eq!(t.input, "lpha ");
+        t.set_input("one two three");
+        t.on_key(key(KeyCode::Char('a'), KeyModifiers::CONTROL));
+        t.on_key(key(KeyCode::Char('e'), KeyModifiers::CONTROL));
+        assert_eq!(t.cursor, 13);
+        t.cursor = 7;
+        t.on_key(key(KeyCode::Char('k'), KeyModifiers::CONTROL));
+        assert_eq!(t.input, "one two");
+        t.set_input("one two");
+        t.cursor = 4;
+        t.on_key(key(KeyCode::Char('u'), KeyModifiers::CONTROL));
+        assert_eq!(t.input, "two");
+        assert_eq!(t.cursor, 0);
+    }
+
+    #[test]
+    fn up_down_move_inside_multiline_draft() {
+        let mut t = Tui::new();
+        t.set_input("ab\ncd");
+        t.on_key(key(KeyCode::Up, KeyModifiers::NONE));
+        assert_eq!(t.cursor, 2, "caret moves to the end of the line above");
+        t.on_key(key(KeyCode::Down, KeyModifiers::NONE));
+        assert_eq!(t.cursor, 5);
+    }
+
+    #[test]
+    fn clean_text_strips_ansi_and_control_characters() {
+        let dirty = "a\x1b[31mred\x1b[0m\tb\x07c";
+        let clean = clean_text(dirty);
+        assert!(!clean.chars().any(char::is_control), "{clean:?}");
+        assert!(clean.contains("red"), "{clean:?}");
+        assert_eq!(clean, "ared    bc");
+        let lines = Tui::entry_lines(&Entry::Info(dirty.into()), 80);
+        let txt: String = lines[0]
+            .spans
+            .iter()
+            .map(|s| &*s.content)
+            .collect();
+        assert!(!txt.chars().any(char::is_control), "{txt:?}");
+    }
+
+    #[test]
+    fn selection_extracts_the_selected_text() {
+        let mut t = Tui::new();
+        t.push(Entry::Info("hello".into()));
+        t.ensure_render_cache(40);
+        t.selection = Some(((0, 0), (0, 4)));
+        assert_eq!(t.selected_text(), "hello");
+        t.selection = Some(((0, 1), (0, 3)));
+        assert_eq!(t.selected_text(), "ell");
+        // Esc clears the selection without clearing the draft.
+        t.set_input("keep");
+        t.on_key(key(KeyCode::Esc, KeyModifiers::NONE));
+        assert!(t.selection.is_none());
+        assert_eq!(t.input, "keep");
+    }
+
+    #[test]
+    fn push_never_moves_a_scrolled_back_view() {
+        let mut t = Tui::new();
+        for _ in 0..20 {
+            t.push(Entry::Info("line".into()));
+        }
+        t.scroll = 5;
+        t.push(Entry::Info("more".into()));
+        assert_eq!(t.scroll, 5, "new output must not re-anchor the reader");
+    }
+
+    #[test]
+    fn draw_keeps_scrolled_view_still_when_output_arrives() {
+        use ratatui::backend::TestBackend;
+        let mut t = Tui::new();
+        for i in 0..30 {
+            t.push(Entry::Info(format!("line {i}")));
+        }
+        let mut terminal = ratatui::Terminal::new(TestBackend::new(40, 20)).unwrap();
+        t.scroll = 4;
+        terminal.draw(|f| t.draw(f)).unwrap();
+        let top_before = t.view_top;
+        assert!(top_before > 0);
+        t.push(Entry::Info("new line".into()));
+        terminal.draw(|f| t.draw(f)).unwrap();
+        assert_eq!(t.view_top, top_before, "the top row must stay put");
+        assert!(t.unseen, "new output below is flagged");
+        assert!(t.scroll > 4);
+    }
+
+    #[test]
+    fn approval_tap_answers_once() {
+        let mut t = Tui::new();
+        t.open_approval("run rm -rf build".into());
+        t.tap_targets
+            .push((Rect::new(0, 0, 5, 1), Tap::Approval('y')));
+        assert!(matches!(
+            t.on_mouse(mouse(MouseEventKind::Up(MouseButton::Left), 1, 0)),
+            Some(Action::Approve(true))
+        ));
+        assert!(t.pending_approval.is_none(), "answer clears the request");
+        assert!(
+            matches!(
+                t.on_mouse(mouse(MouseEventKind::Up(MouseButton::Left), 1, 0)),
+                Some(Action::None)
+            ),
+            "a stale tap must not approve the next request"
+        );
+        // Same through the keyboard.
+        t.open_approval("next".into());
+        assert!(matches!(
+            t.on_key(key(KeyCode::Char('n'), KeyModifiers::NONE)),
+            Action::Approve(false)
+        ));
+        assert!(t.pending_approval.is_none());
+        assert!(matches!(
+            t.on_key(key(KeyCode::Char('y'), KeyModifiers::NONE)),
+            Action::None
+        ));
+    }
+
+    #[test]
+    fn plan_entry_updates_in_place() {
+        use crate::tools::TodoItem;
+        let mut t = Tui::new();
+        let todo = |c: &str, s: &str| TodoItem {
+            content: c.into(),
+            status: s.into(),
+        };
+        t.push(Entry::Info("before".into()));
+        t.ensure_render_cache(40);
+        t.set_plan(&[todo("one", "pending"), todo("two", "pending")]);
+        t.ensure_render_cache(40);
+        t.set_plan(&[todo("one", "completed"), todo("two", "pending")]);
+        t.ensure_render_cache(40);
+        let plans = t
+            .entries
+            .iter()
+            .filter(|e| matches!(e, Entry::Plan(_)))
+            .count();
+        assert_eq!(plans, 1, "plan updates in place instead of appending");
+        let text: String = t
+            .cached_lines
+            .iter()
+            .flat_map(|l| l.spans.iter().map(|s| s.content.to_string()))
+            .collect::<Vec<_>>()
+            .join("");
+        assert!(text.contains("☑ one"), "{text}");
+        assert!(text.contains("☐ two"), "{text}");
+    }
+
+    #[test]
+    fn wheel_scroll_survives_the_next_redraw() {
+        use ratatui::backend::TestBackend;
+        let mut t = Tui::new();
+        for i in 0..60 {
+            t.push(Entry::Info(format!("line {i}")));
+        }
+        let mut terminal = ratatui::Terminal::new(TestBackend::new(40, 20)).unwrap();
+        terminal.draw(|f| t.draw(f)).unwrap();
+        assert_eq!(t.scroll, 0);
+        // A hold plus two follow-ups, as a touch swipe delivers them.
+        for _ in 0..3 {
+            t.on_mouse(mouse(MouseEventKind::ScrollUp, 5, 5));
+            terminal.draw(|f| t.draw(f)).unwrap();
+        }
+        assert!(t.scroll > 0, "wheel up must scroll back and stay there");
+        let top = t.view_top;
+        assert!(top > 0);
+        // A new line arrives while scrolled back: the top row stays put.
+        t.push(Entry::Info("fresh".into()));
+        terminal.draw(|f| t.draw(f)).unwrap();
+        assert_eq!(t.view_top, top);
+        assert!(t.unseen);
+    }
+
+    #[test]
+    fn user_prompt_wraps_with_bar_and_preserves_lines() {
+        let prompt =
+            "please inspect the whole repository and then rewrite the parser carefully today";
+        let lines = Tui::entry_lines(&Entry::User(prompt.into()), 30);
+        assert!(lines.len() > 1, "long prompt must wrap: {lines:#?}");
+        let texts: Vec<String> = lines
+            .iter()
+            .map(|l| l.spans.iter().map(|s| s.content.as_ref()).collect())
+            .collect();
+        assert!(texts.iter().all(|t| t.starts_with("▌ ")), "{texts:#?}");
+        let joined = texts.join(" ");
+        for word in prompt.split_whitespace() {
+            assert!(joined.contains(word), "missing {word:?} in {joined:?}");
+        }
+        let multi = Tui::entry_lines(&Entry::User("first line\nsecond line".into()), 40);
+        assert_eq!(multi.len(), 2, "newlines stay as separate rows");
+        assert!(multi[1].spans.iter().any(|s| s.content.contains("second")));
+    }
+
+    #[test]
+    fn reflow_drops_stale_selection() {
+        let mut t = Tui::new();
+        t.push(Entry::Info("hello".into()));
+        t.ensure_render_cache(40);
+        t.selection = Some(((0, 0), (0, 2)));
+        t.ensure_render_cache(30);
+        assert!(t.selection.is_none(), "width change must clear selection");
+    }
+
+    #[test]
+    fn picker_is_a_bottom_sheet_sized_to_content() {
+        use ratatui::backend::TestBackend;
+        let mut t = Tui::new();
+        t.open_picker(
+            "theme",
+            vec!["lauda".into(), "dracula".into(), "nord".into()],
+        );
+        let mut terminal = ratatui::Terminal::new(TestBackend::new(100, 30)).unwrap();
+        terminal.draw(|f| t.draw(f)).unwrap();
+        // Width capped at 78, height = 3 items + 4 chrome rows, bottom-anchored.
+        assert_eq!(t.last_picker, Some(Rect::new(11, 23, 78, 7)));
+        let buf = terminal.backend().buffer();
+        let row = |y: u16| -> String {
+            (0..buf.area.width)
+                .map(|x| buf.cell((x, y)).map(|c| c.symbol()).unwrap_or(" "))
+                .collect()
+        };
+        assert!(row(0).trim().is_empty(), "no full-screen panel behind sheet");
+        assert!(row(23).contains("theme"));
+        assert!(row(23).trim().starts_with('╭'));
+        assert!(row(29).trim().starts_with('╰'));
+        // Tap the third row (items start at y + 2) and confirm "nord".
+        let action = t.on_mouse(mouse(MouseEventKind::Up(MouseButton::Left), 20, 27));
+        assert!(
+            matches!(action, Some(Action::OpenSlash(ref c)) if c == "theme:nord"),
+            "got {action:?}"
+        );
+        assert!(t.picker.is_none());
+
+        // A long list is capped to leave headroom and never absorbs the footer.
+        let many: Vec<String> = (0..40).map(|i| format!("item {i}")).collect();
+        t.open_picker("models", many);
+        terminal.draw(|f| t.draw(f)).unwrap();
+        assert_eq!(t.last_picker, Some(Rect::new(11, 2, 78, 28)));
+        // Footer row inside the sheet (y = 28) is not an item row.
+        let action = t.on_mouse(mouse(MouseEventKind::Up(MouseButton::Left), 20, 28));
+        assert!(action.is_none(), "got {action:?}");
+        assert!(t.picker.is_some(), "footer tap must not pick an item");
+    }
+
+    #[test]
+    fn approval_sheet_is_bottom_anchored_and_wins_taps() {
+        use ratatui::backend::TestBackend;
+        let mut t = Tui::new();
+        t.toggle_banner();
+        t.push(Entry::Info("keep me visible".into()));
+        t.open_approval("run_command: rm -rf target/".into());
+        assert!(t.modal_open(), "approval blocks transcript interactions");
+        let mut terminal = ratatui::Terminal::new(TestBackend::new(80, 24)).unwrap();
+        terminal.draw(|f| t.draw(f)).unwrap();
+        let buf = terminal.backend().buffer();
+        let row = |y: u16| -> String {
+            (0..buf.area.width)
+                .map(|x| buf.cell((x, y)).map(|c| c.symbol()).unwrap_or(" "))
+                .collect()
+        };
+        assert!(
+            (0..24).any(|y| row(y).contains("keep me visible")),
+            "transcript stays visible above the sheet"
+        );
+        // 1 detail + 1 key row + 2 chrome + 2 borders = 6 rows at the bottom.
+        assert!(row(18).contains("approval"), "{:?}", row(18));
+        assert!(row(22).contains("yes"), "{:?}", row(22));
+        // Full-width bottom sheet: its border replaces the footer/brand row.
+        assert!(row(23).trim_start().starts_with('╰'), "{:?}", row(23));
+        assert!(row(23).trim_end().ends_with('╯'), "{:?}", row(23));
+        assert!(
+            t.tap_targets
+                .iter()
+                .all(|(_, tap)| matches!(tap, Tap::Approval(_))),
+            "hidden footer/dashboard targets must not leak under the sheet: {:?}",
+            t.tap_targets
+        );
+        let before_banner = t.show_banner;
+        let action = t.on_mouse(mouse(MouseEventKind::Up(MouseButton::Left), 1, 23));
+        assert!(action.is_none(), "sheet border is not a hidden brand tap");
+        assert_eq!(t.show_banner, before_banner);
+        let rect = t
+            .tap_targets
+            .iter()
+            .find_map(|(r, tap)| matches!(tap, Tap::Approval('y')).then_some(*r))
+            .unwrap();
+        let action = t.on_mouse(mouse(
+            MouseEventKind::Up(MouseButton::Left),
+            rect.x,
+            rect.y,
+        ));
+        assert!(matches!(action, Some(Action::Approve(true))));
+        assert!(t.pending_approval.is_none());
+    }
+
+    fn entry_texts(e: &Entry, width: u16) -> Vec<String> {
+        Tui::entry_lines(e, width)
+            .iter()
+            .map(|l| l.spans.iter().map(|s| s.content.as_ref()).collect())
+            .collect()
+    }
+
+    #[test]
+    fn thought_blocks_show_duration_and_toggle_body() {
+        let thought = |expanded: bool| {
+            Entry::Reasoning(Thought {
+                text: "inspect framing first".into(),
+                started: Instant::now(),
+                done: Some(Duration::from_millis(1100)),
+                expanded,
+                touched: false,
+            })
+        };
+        let collapsed = entry_texts(&thought(false), 80);
+        assert_eq!(collapsed, vec!["+ Thought · 1.1s".to_string()]);
+        let expanded = entry_texts(&thought(true), 80);
+        assert_eq!(expanded[0], "- Thought · 1.1s");
+        assert!(expanded.iter().any(|l| l.contains("inspect framing first")));
+    }
+
+    #[test]
+    fn thinking_streams_live_collapses_and_taps_open() {
+        use ratatui::backend::TestBackend;
+        let mut t = Tui::new();
+        t.toggle_banner();
+        t.push_reasoning_text("first step");
+        let live = line_texts(&t, 60);
+        assert!(live[0].starts_with("- Thought · "), "{live:?}");
+        assert!(live.iter().any(|l| l.contains("first step")), "{live:?}");
+        t.push_reasoning_text(" then second");
+        let live = line_texts(&t, 60);
+        assert!(
+            live.iter().any(|l| l.contains("first step then second")),
+            "{live:?}"
+        );
+        // Assistant output closes the thought: frozen duration, collapsed.
+        t.push_stream_text("answer");
+        let done = line_texts(&t, 60);
+        assert!(done[0].starts_with("+ Thought · "), "{done:?}");
+        assert!(
+            !done.iter().any(|l| l.contains("first step")),
+            "finished thought should collapse: {done:?}"
+        );
+        // Tapping the collapsed block opens its reasoning body again.
+        let mut terminal = ratatui::Terminal::new(TestBackend::new(80, 30)).unwrap();
+        terminal.draw(|f| t.draw(f)).unwrap();
+        let (rect, _) = t
+            .tap_targets
+            .iter()
+            .find(|(_, tap)| matches!(tap, Tap::ToggleEntry(0)))
+            .cloned()
+            .expect("thought block must be tappable");
+        let action = t.on_mouse(mouse(
+            MouseEventKind::Up(MouseButton::Left),
+            rect.x + 2,
+            rect.y,
+        ));
+        assert!(matches!(action, Some(Action::None)));
+        assert!(matches!(
+            &t.entries[0],
+            Entry::Reasoning(th) if th.expanded && th.touched
+        ));
+        t.ensure_render_cache(60);
+        let reopened: Vec<String> = t
+            .cached_lines
+            .iter()
+            .map(|l| l.spans.iter().map(|s| s.content.as_ref()).collect())
+            .collect();
+        assert!(reopened[0].starts_with("- Thought · "), "{reopened:?}");
+        assert!(reopened.iter().any(|l| l.contains("first step")));
+    }
+
+    #[test]
+    fn live_command_streams_output_and_tap_expands() {
+        use ratatui::backend::TestBackend;
+        let mut t = Tui::new();
+        t.toggle_banner();
+        t.push_command("$ cargo test");
+        t.push_command_output("line1\nline2\n");
+        let running = line_texts(&t, 60);
+        assert_eq!(running[0], "⌘ cargo test");
+        assert!(running.iter().any(|l| l.contains("line1")), "{running:?}");
+        // Long live output keeps the newest lines and notes what is hidden.
+        for i in 3..=8 {
+            t.push_command_output(&format!("line{i}\n"));
+        }
+        let tail = line_texts(&t, 60);
+        assert!(tail.iter().any(|l| l.contains("+2 earlier lines")), "{tail:?}");
+        assert!(!tail.iter().any(|l| l.trim() == "line1"), "{tail:?}");
+        assert!(tail.iter().any(|l| l.trim() == "line8"), "{tail:?}");
+        // Finishing replaces the header icon and stores the final report.
+        let out = (1..=10)
+            .map(|i| format!("line{i}"))
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert!(t.finish_command(true, &out, &out));
+        let finished = line_texts(&t, 60);
+        assert!(finished[0].starts_with("✔ cargo test"), "{finished:?}");
+        assert!(finished.iter().any(|l| l.trim() == "line1"), "{finished:?}");
+        assert!(
+            finished.iter().any(|l| l.contains("+4 lines · tap to expand")),
+            "{finished:?}"
+        );
+        assert!(!finished.iter().any(|l| l.trim() == "line10"), "{finished:?}");
+        // Tap the command cell to expand the full output.
+        let mut terminal = ratatui::Terminal::new(TestBackend::new(80, 30)).unwrap();
+        terminal.draw(|f| t.draw(f)).unwrap();
+        let (rect, _) = t
+            .tap_targets
+            .iter()
+            .find(|(_, tap)| matches!(tap, Tap::ToggleEntry(0)))
+            .cloned()
+            .expect("command cell must be tappable");
+        t.on_mouse(mouse(
+            MouseEventKind::Up(MouseButton::Left),
+            rect.x + 2,
+            rect.y,
+        ));
+        assert!(matches!(
+            &t.entries[0],
+            Entry::Command { expanded: true, status: Some(true), .. }
+        ));
+        t.ensure_render_cache(60);
+        let expanded: Vec<String> = t
+            .cached_lines
+            .iter()
+            .map(|l| l.spans.iter().map(|s| s.content.as_ref()).collect())
+            .collect();
+        assert!(expanded.iter().any(|l| l.trim() == "line10"), "{expanded:?}");
+        assert!(
+            !expanded.iter().any(|l| l.contains("tap to expand")),
+            "{expanded:?}"
+        );
+    }
+
+    #[test]
+    fn tool_result_row_tap_expands_output() {
+        use ratatui::backend::TestBackend;
+        let mut t = Tui::new();
+        t.toggle_banner();
+        t.push(Entry::ToolResult {
+            name: "run".into(),
+            ok: true,
+            preview: "1\n2\n3\n4\n5\n6".into(),
+            output: "1\n2\n3\n4\n5\n6".into(),
+            expanded: false,
+        });
+        let mut terminal = ratatui::Terminal::new(TestBackend::new(80, 30)).unwrap();
+        terminal.draw(|f| t.draw(f)).unwrap();
+        let (rect, _) = t
+            .tap_targets
+            .iter()
+            .find(|(_, tap)| matches!(tap, Tap::ToggleEntry(0)))
+            .cloned()
+            .expect("tool result must be tappable");
+        t.on_mouse(mouse(
+            MouseEventKind::Up(MouseButton::Left),
+            rect.x + 2,
+            rect.y,
+        ));
+        assert!(matches!(
+            &t.entries[0],
+            Entry::ToolResult { expanded: true, .. }
+        ));
     }
 }

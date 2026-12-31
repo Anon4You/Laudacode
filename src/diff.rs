@@ -112,14 +112,27 @@ pub fn unified_diff(path: &str, old: &str, new: &str, context: usize) -> FileDif
             text: format!("+++ b/{path}"),
         },
     ];
-    let mut added = 0usize;
-    let mut removed = 0usize;
-    // 1-based line cursors into the old/new files.
-    let (mut cur_old, mut cur_new) = (1usize, 1usize);
+    let count = |ops: &[(LineKind, &str)], skip: LineKind| ops.iter().filter(|o| o.0 != skip).count();
+    let added = ops.iter().filter(|o| o.0 == LineKind::Add).count();
+    let removed = ops.iter().filter(|o| o.0 == LineKind::Del).count();
+    if added == 0 && removed == 0 {
+        return FileDiff {
+            path: path.into(),
+            added: 0,
+            removed: 0,
+            lines: Vec::new(),
+        };
+    }
 
     let mut i = 0usize;
-    let mut truncated = false;
-    while i < ops.len() {
+    while out.len() <= MAX_DIFF_LINES {
+        // Skip untouched lines up to the next change.
+        while i < ops.len() && ops[i].0 == LineKind::Ctx {
+            i += 1;
+        }
+        if i == ops.len() {
+            break;
+        }
         // Find this change cluster: consecutive changes bridged by short
         // equal runs (<= 2*context).
         let mut j = i;
@@ -141,74 +154,33 @@ pub fn unified_diff(path: &str, old: &str, new: &str, context: usize) -> FileDif
                 }
             }
         }
-        let cluster_end = (last_change + 1).min(ops.len());
         let range_start = i.saturating_sub(context);
-        let range_end = (cluster_end + context).min(ops.len());
+        let range_end = (last_change + 1 + context).min(ops.len());
+        let (before, hunk) = (&ops[..range_start], &ops[range_start..range_end]);
 
-        // Hunk header from the pre-computed range.
-        let old_first = cur_old;
-        let new_first = cur_new;
-        let mut old_cnt = 0usize;
-        let mut new_cnt = 0usize;
-        for op in &ops[range_start..range_end] {
-            match op.0 {
-                LineKind::Del => old_cnt += 1,
-                LineKind::Add => new_cnt += 1,
-                _ => {
-                    old_cnt += 1;
-                    new_cnt += 1;
-                }
-            }
-        }
+        // 1-based first line and length on each side of the hunk.
         out.push(DiffLine {
             kind: LineKind::Meta,
-            text: format!("@@ -{old_first},{old_cnt} +{new_first},{new_cnt} @@"),
+            text: format!(
+                "@@ -{},{} +{},{} @@",
+                count(before, LineKind::Add) + 1,
+                count(hunk, LineKind::Add),
+                count(before, LineKind::Del) + 1,
+                count(hunk, LineKind::Del),
+            ),
         });
-        for op in &ops[range_start..range_end] {
-            match op.0 {
-                LineKind::Add => added += 1,
-                LineKind::Del => removed += 1,
-                _ => {}
-            }
-            out.push(DiffLine {
-                kind: op.0,
-                text: match op.0 {
-                    LineKind::Add => format!("+{}", op.1),
-                    LineKind::Del => format!("-{}", op.1),
-                    LineKind::Ctx => format!(" {}", op.1),
-                    LineKind::Meta => op.1.to_string(),
-                },
-            });
-            match op.0 {
-                LineKind::Del => cur_old += 1,
-                LineKind::Add => cur_new += 1,
-                _ => {
-                    cur_old += 1;
-                    cur_new += 1;
-                }
-            }
-        }
-
+        out.extend(hunk.iter().map(|op| DiffLine {
+            kind: op.0,
+            text: match op.0 {
+                LineKind::Add => format!("+{}", op.1),
+                LineKind::Del => format!("-{}", op.1),
+                LineKind::Ctx => format!(" {}", op.1),
+                LineKind::Meta => op.1.to_string(),
+            },
+        }));
         i = range_end;
-        // Skip untouched gap before the next cluster.
-        while i < ops.len() && ops[i].0 == LineKind::Ctx {
-            i += 1;
-        }
-        if i < ops.len() && out.len() > MAX_DIFF_LINES {
-            truncated = true;
-            break;
-        }
     }
-    let _ = truncated;
 
-    if added == 0 && removed == 0 {
-        return FileDiff {
-            path: path.into(),
-            added: 0,
-            removed: 0,
-            lines: vec![],
-        };
-    }
     if out.len() > MAX_DIFF_LINES + 2 {
         out.truncate(MAX_DIFF_LINES + 2);
         out.push(DiffLine {

@@ -31,7 +31,6 @@ approval_mode   = "suggest"
 
 [providers.openrouter]
 base_url = "https://openrouter.ai/api/v1"
-api_key  = "sk-or-v1-..."
 model    = "openai/gpt-4o-mini"
 
 [providers.openrouter.headers]
@@ -68,6 +67,22 @@ enabled     = true
 allow_read  = ["/opt/toolchain"]
 allow_write = ["/var/cache/build"]
 ```
+
+## API keys
+
+API keys are never written to `config.toml`. Add a provider with
+`/provider add` (or `laudacode provider add`), or pass a key through
+`OPENAI_API_KEY` / `--api-key`. Stored keys live in `secrets.enc` under the
+config directory, encrypted with AES-256-GCM using a random key in
+`secrets.key` (both `0600`; same layout on Termux, Linux, macOS and Windows).
+Old configs with inline `api_key = "..."` are migrated automatically on load
+and the plaintext field is removed.
+
+Agent tools refuse to read the config directory's config/vault files, and
+shell/process children do not inherit credential-shaped environment variables
+(such as `*_API_KEY`, `*_TOKEN`, `*_SECRET`, `*_PASSWORD`). To change a key
+later use `/provider edit` or set the environment variable, which still takes
+precedence over stored keys.
 
 ## Profiles
 
